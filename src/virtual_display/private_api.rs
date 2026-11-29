@@ -164,6 +164,11 @@ impl Handle {
         self.display_id
     }
 
+    /// The id the display reports now, which moves when WindowServer re-registers it.
+    pub(super) fn live_display_id(&self) -> u32 {
+        unsafe { msg_send![self.raw, displayID] }
+    }
+
     /// Re-apply settings with a single new mode — the live-resize primitive.
     /// Same `applySettings:` call that registered the display in `create`;
     /// calling it again on the live instance switches the active mode (the
@@ -372,6 +377,7 @@ pub(super) fn select_mode(display: u32, w: u32, h: u32, px_w: u32) -> Result<boo
 /// selects the scaled mode, so the caller picks it (`panel_size_mm`).
 /// `hidpi_capable` marks a display that may run HiDPI at some point in its
 /// life (it gets its own product id); `hidpi` is the initial mode.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create(
     width: u32,
     height: u32,
@@ -380,6 +386,8 @@ pub(super) fn create(
     hidpi_capable: bool,
     hidpi: bool,
     size_mm: (f64, f64),
+    serial: u32,
+    product_override: Option<u32>,
 ) -> Result<Handle> {
     let desc_class = class_required("CGVirtualDisplayDescriptor")?;
     let display_class = class_required("CGVirtualDisplay")?;
@@ -417,21 +425,27 @@ pub(super) fn create(
         // with a running macrdp: macOS applies mode settings per vendor/product,
         // so re-moding one display also re-modes the other (observed: a test's
         // re-modes dragged the agent's display from 3456×2170 to 800×502).
+        // A multi-monitor session's extra displays pass their own product
+        // id: one sharing the main display's had macOS refuse a mode for the
+        // main display that an extra display had used (seen live 2026-11-25).
         let product: u32 = if cfg!(test) {
             0x6D616354 // "macT"
+        } else if let Some(product) = product_override {
+            product
         } else if hidpi_capable {
             0x6D616348 // "macH"
         } else {
             0x6D616372 // "macr"
         };
         let _: () = msg_send![desc, setProductID: product];
-        let _: () = msg_send![desc, setVendorID: 0x6D616372u32];
+        let _: () = msg_send![desc, setVendorID: super::VENDOR_ID];
         // Was hardcoded to 1: a second macrdp process (e.g. two concurrent
         // installs, or dev testing alongside a running instance) registering a
         // display with an identical vendor/product/serial triple gets its
         // descriptor rejected by CGVirtualDisplay initWithDescriptor: outright
-        // (returns nil). Per-process id keeps concurrent instances from colliding.
-        let _: () = msg_send![desc, setSerialNum: std::process::id()];
+        // (returns nil). The caller passes a per-process (and, with several
+        // displays, per-display) serial so they don't collide.
+        let _: () = msg_send![desc, setSerialNum: serial];
 
         // 2. CGVirtualDisplay instance from the descriptor.
         let display: *mut AnyObject = msg_send![display_class, alloc];

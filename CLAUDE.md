@@ -9,6 +9,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 > - `@docs/macos-gotchas.md` — TCC, CGVirtualDisplay, QoS, activation (always loaded)
 > - `@docs/known-quirks.md` — hard-won client/codec/audio behavioural notes (always loaded)
 > - `@docs/conventions.md` — conventions worth keeping when adding code (always loaded)
+> - `docs/user-manual.md` — the user-facing manual (install, connect, every controller setting with
+>   screenshots, troubleshooting). **When the controller's settings window changes, regenerate its
+>   screenshots** (`gui/.build/release/macrdptray --render-screenshots docs/images/manual`, drawn
+>   offscreen from a sample config) **and update the manual's text.**
 > - `docs/features.md` — what works today, per-feature caveats. Read before changing or
 >   describing a feature's behaviour.
 > - `docs/architecture.md` — module map + cross-cutting design (TLS, auth, session and
@@ -23,15 +27,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Status
 
 Functional v0 — daily-driver usable on a trusted LAN and over the internet
-(VPN/ZeroTier). **Latest release: v0.10.9** (v0.10.8 was tagged but never released; Windows App on Windows no longer loops
-through blank recovery, #273/#269; opt-in `--network-autodetect` with a connect-time
-bandwidth burst, #274/#235; every `ironrdp-*` crate from clintcan/IronRDP's `macrdp`
-branch, #271; the IronRDP pin guard, #272).
+(VPN/ZeroTier). **Latest release: v0.12.0** (security: concurrent takeover candidates #307 (fork div 37,
+upstream #2535), UDP SYN reflection capped #308, authenticated connections refunded by the rate
+limit #311, host-named certificate #310; quicker first connect #303; HiDPI with multi-monitor #305;
+`--main-display-while-connected` #304; camera back in the DMG #319/#320; v0.11.2: USB redirection
+fixed, #300).
 **Per-release detail — what shipped, what was verified live, the war stories — lives in
 `docs/release-history.md`; read it before reasoning about when/why something changed.**
 Release cuts update that file, the README Status (replace the **Latest** line and push the
 previous release down as a one-line bullet in **Recent releases** — keep it a list, never a
-paragraph), and this Status line.
+paragraph), and this Status line. **Build the `-usb` DMG exactly as `packaging/README.md` ("The
+release DMG") says: the server with its USB profile, the controller with `CAMERA_EXTENSION=1` and
+both camera profiles, after tagging; then run the checks listed there on the mounted DMG before
+publishing.** The v0.11.2 DMG shipped without the camera extension (#319).
 
 ## Before you call a change "live"
 

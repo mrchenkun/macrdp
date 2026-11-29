@@ -1,8 +1,11 @@
 # Two UDP tunnels: lossy audio and EGFX on UDP in one session
 
-Status: **design, not started.** Build it on the `macrdp-79e763a0` fork branch once the macrdp PR
-that moves the pins there has merged; the code it changes (`crates/ironrdp-server/src/mt/session.rs`)
-was restructured by that rebase.
+Status: **shipped in v0.10.10 (#288); built and live-tested on mstsc (Windows 11), 2026-11-24.** clintcan/IronRDP#4 (points 1–7
+below) and #5 (point 8, plus sending the Soft-Sync as soon as both tunnels are bound and both channels
+are open: waiting for the first EGFX batch stalled every two-tunnel connect for about 4 s), merged into
+`macrdp-79e763a0` (tip `4651b21a`). macrdp's watchdog also counts ack silence from the move onto the
+tunnel, not from the last ack (a false de-migration on the first frame otherwise). Live: near-instant
+connect, sound, monitor moves both ways, minimize and restore. The bind timeout is 5 s.
 
 ## The gap
 

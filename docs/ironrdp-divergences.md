@@ -7,8 +7,10 @@ upstream Devolutions/IronRDP@79e763a0 plus macrdp's divergences in `ironrdp-serv
 drops the workspace lints from two crates (see "Lints" below). The subject has the crate and the
 number, for example `server: (35) measure bandwidth at connect time and report it`.
 
-The old branch `macrdp` (upstream e258f6a0 plus the divergences, last commit fd3798d3) stays. Releases
-before this pin build from it. Its log is in this file's git history.
+The old branch `macrdp` (upstream e258f6a0 plus the divergences, last commit fd3798d3) stays: v0.10.7
+to v0.10.9 build from it, and v0.10.10 onward from `macrdp-79e763a0`. Its log is in this file's git
+history. The fork keeps only `master` and the `macrdp*` branches; a feature branch is deleted once its PR
+is merged (the PR keeps a "Restore branch" button).
 
 To change a divergence: make the commit on the branch, then bump the rev in `Cargo.toml` (every
 `ironrdp-*` entry, so that all crates come from one source), and update the log below. The same rev
@@ -101,7 +103,7 @@ renamed for this (11): `RdpdrDriveServerFactory`, `RdpdrDriveMessage`, `RdpdrDri
 | (2)(3)(8) | Audio on its own bounded channel (50); drop-stale lag model with resync after a writer stall; per-wave duration for AAC | `macrdp.rs` `AudioDispatch` (one more arm in `server.rs` `client_loop_queued`), `AudioLagModel`, `discard_stale_macrdp_audio` (called from `discard_stale_session_events`); `sound.rs` `AudioWave`, `set_audio_sender` | `SoundServerFactory::set_audio_sender` |
 | (4) | Batch priority: CLIPRDR, then EGFX + rest, then RDPDR | `macrdp.rs` `prioritize_batch`, called in `dispatch_server_events` before upstream's deferral loop | — |
 | (11) | Our RDPDR drive + smart card processor | `rdpdr_drive.rs` (`RdpdrDriveChannelFactory`); the `ServerEvent::RdpdrDrive` arm → `macrdp::dispatch_rdpdr_drive` | `with_rdpdr_drive_factory`, `RdpdrHandle` |
-| (12) | Our UDP multitransport (RDPEUDP + DTLS lossy audio + Soft-Sync + watchdog de-migration) | `mt/` (`session.rs` holds the server side); hooks in `prepare_pending_connection`, `accept_finalize`, `handle_message_channel_data`, `process_x224`, the `Egfx` arm of `dispatch_server_events`, a tunnel arm in `client_loop_queued` | `set_multitransport_*`, `set_egfx_on_*_handle`, `set_demigrate_request_handle`, `set_migrate_egfx` |
+| (12) | Our UDP multitransport (RDPEUDP + DTLS lossy audio + Soft-Sync + watchdog de-migration). The listener answers a SYN with a SYN+ACK no larger than the SYN, drops a peer that sends nothing after its SYN after 5 s, opens flows only on a SYN and keeps at most 256 peers (#308) | `mt/` (`session.rs` holds the server side); hooks in `prepare_pending_connection`, `accept_finalize`, `handle_message_channel_data`, `process_x224`, the `Egfx` arm of `dispatch_server_events`, a tunnel arm in `client_loop_queued` | `set_multitransport_*`, `set_egfx_on_*_handle`, `set_demigrate_request_handle`, `set_migrate_egfx` |
 | (14) | EGFX decline flag (no CapabilitiesConfirm for a no-AVC client) | `gfx.rs` `GfxDvcBridge::with_decline_flag`, `process` | `GfxDvcBridge::with_decline_flag`, called in macrdp's `GfxServerFactory::build_server_with_handle(GfxContext)` |
 | (15) | Kernel TCP RTT at accept | `macrdp.rs` `tcp_srtt_ms`, `store_link_rtt`; `TcpConnectionSource::accept` → `IncomingConnection.link_rtt_ms`; stored in `serve_connection` (fresh) and `finalize_negotiated` (preemption winner) | `set_link_rtt_handle` |
 | (16) | Our URBDRC USB processor | `rdpeusb.rs` (`UrbdrcChannelFactory`); the `ServerEvent::Urbdrc` arm → `macrdp::dispatch_urbdrc` | `with_urbdrc_factory`, `UsbHandle` |
@@ -111,6 +113,8 @@ renamed for this (11): `RdpdrDriveServerFactory`, `RdpdrDriveMessage`, `RdpdrDri
 | (25) | Our MS-RDPEAI microphone | `audin.rs` (`AudinChannelFactory`) | `with_audin_factory` |
 | (30) | An auto-reconnect cookie that fails verification falls back to a normal logon instead of denying the connection | `client_accepted`, the auto-reconnect check; `macrdp.rs` `is_stale_reconnect_cookie` | — |
 | (35) | Optional Connect-Time Auto-Detection when auto-detect is enabled: an RTT probe, a 256 KiB bandwidth burst and a Network Characteristics Result between Client Info and licensing; later results report this connect-time bandwidth instead of the continuous figure. Based on clintcan/macrdp#235 by @JulyStar-Lv. Pairs with acceptor divergence (7) | `macrdp.rs` `connect_time_autodetect`, `await_autodetect_reply`, `connect_time_autodetect_hook`; the `accept_finalize_with_hooks` call in `accept_finalize`; `autodetect.rs` `connect_time_*`, `PendingBandwidth::ConnectTime`, `build_netchar_result` | `--network-autodetect` (macrdp: `enable_autodetect()` + a 1 s `ServerEvent::AutoDetectRttRequest` ticker) |
+| (36) | Pass the monitor-layout option to every connection and report the adopted layout (multi-monitor, with acceptor (8)); before a reactivation, ask the display for the layout it now serves | `server.rs` `PendingConnection::new`, `RdpServerOptions::honor_client_monitor_layout`, `ConnectionInfo::monitor_layout`, the `DeactivationReactivation` arm, `BoundDisplaySlot::monitor_layout`; `builder.rs`; `display.rs` | `with_honor_client_monitor_layout(bool)`, `ConnectionInfo::monitor_layout`, `RdpServerDisplay::monitor_layout()` |
+| (37) | Negotiate up to 8 preemption candidates at once instead of one, so a few silent connections can't keep the server from negotiating anyone (#307). Backport of Devolutions/IronRDP#2535 (open); drops at the pin that includes it | `server.rs` `MAX_CONCURRENT_CANDIDATES`, `next_probe`, the `Preempt` arm of `serve_connection` (`probes`) | — |
 
 Notes on the port to 79e763a0. Upstream replaced the per-connection `Rc<Mutex<Self>>` and the
 parallel dispatch futures with one `select!` loop over a FIFO outbound queue (#2349, #2431, #2312),
@@ -158,6 +162,21 @@ says otherwise.
   `egfx_on_udp` lives in the `mt` state; upstream has its own field of that name, which stays false.
   Upstream's own EGFX Soft-Sync stays inert, because it needs a `udp_transport` that only
   `with_udp_transport` creates.
+  **Two tunnels (clintcan/IronRDP#4, 2026-11-24):** with lossy audio and EGFX migration both on
+  (`MtConfig::second_tunnel`), the client's S_OK to the first (`UdpFecL`) offer owes a second
+  Initiate Multitransport Request (`UdpFecR`), sent on the message channel from
+  `mt_with_owed_soft_sync` (which now takes `message_channel_id`) with its own CSPRNG cookie,
+  registered with the listener and sharing the first tunnel's inbound sender (`ReliableTunnel`).
+  The Soft-Sync gate waits for it to bind (`SECOND_TUNNEL_BIND_TIMEOUT`, 5 s) and then sends one
+  request with two lists (dvc (3)'s `request_soft_sync_lists`): lossy audio on the lossy tunnel,
+  EGFX on the reliable one. A refusal or a timeout falls back to audio alone, as before. EGFX data
+  and replies to tunnel data use the reliable tunnel's cookie (`egfx_tunnel_cookie`); `Drop`
+  retires both tunnels. `MACRDP_UDP_SECOND_TUNNEL=0` turns it off.
+  **clintcan/IronRDP#5 (2026-11-24):** the client loop hands the tunnel's inbound receiver back when it
+  ends (`TunnelInbound::restore`), so a reactivation keeps reading the tunnel (a monitor move left the
+  picture blank with EGFX on the tunnel); and the two-tunnel Soft-Sync goes out from the client's
+  dynamic-channel data as soon as it can (`mt_soft_sync_after_dvc_input`, one hook line in
+  `process_x224`), since waiting for the first EGFX batch stalled mstsc for about 4 s.
   The multitransport offer needs the MCS message channel (since e258f6a0; the older fork fell back to
   the I/O channel). mstsc sends it; a client that doesn't gets no UDP offer.
   **The one Soft-Sync (fix of 2026-11-13, silent lossy audio since v0.10.0):** mstsc answers the
@@ -222,7 +241,8 @@ says otherwise.
   `measured_bandwidth_kbps`, and the connect-time measurement does not update `AutoDetectHandles`.
   Tests: `autodetect::connect_time_tests` (run by the CI server-test step) and macrdp's
   `conn_test::network_autodetect_reports_the_connect_time_bandwidth`. Upstream candidate (together
-  with acceptor (7)). Not live-tested on this base yet.
+  with acceptor (7)). Live on this base (2026-11-24, v0.10.10 on the mini): mstsc and Windows App on
+  Windows showed 91.27 and 95.42 Mbps, "good", with no noticeable login delay.
   **Open follow-up:** results still always report the connect-time figure. Upstream #2021 (in
   79e763a0) now brackets a single large EGFX write, so in-session measurements are better than before,
   and always preferring the connect-time figure hides them. Changing the rule to "connect-time until a
@@ -318,7 +338,7 @@ multitransport client, a successful NLA for (18), and (20)'s placement in `clien
 
 ## ironrdp-acceptor
 
-`src/` is upstream 79e763a0 except `connection.rs`, which carries (4), (5) and (7), and `lib.rs`,
+`src/` is upstream 79e763a0 except `connection.rs`, which carries (4), (5), (7) and (8), and `lib.rs`,
 which carries (7)'s finalize driver. Every insertion is marked `(macrdp divergence N)`. The crate keeps
 IronRDP's workspace lints and is lint-clean under them.
 
@@ -354,6 +374,28 @@ IronRDP's workspace lints and is lint-clean under them.
     `accept_finalize_with_handlers()` now calls it with a no-op handler, so its behaviour is
     unchanged. A client whose credentials are refused gets no burst. Used by server
     divergence (35). Upstream candidate.
+
+(8) **Adopt a multi-monitor client's layout** (NOT upstreamed; added 2026-11-25 in
+    clintcan/IronRDP#6, for macrdp's multi-monitor sessions, `docs/multi-monitor-design.md`).
+    `Acceptor::set_honor_client_monitor_layout(bool)`, off by default. With it on and
+    `set_honor_client_desktop_size` set, a client whose Client Monitor Data holds a usable
+    layout (2 to 16 monitors, exactly one primary at (0,0), each 200 pixels to the operator
+    maximum, no overlaps, a bounding box that is a valid desktop size; `adopt_monitor_layout`)
+    gets a desktop the size of the bounding box, and a Monitor Layout PDU listing its monitors
+    as it sent them, primary-relative and possibly negative, as xrdp and FreeRDP's server do.
+    The operator maximum then applies per monitor. `AcceptorResult::monitor_layout` reports
+    the adopted layout; server divergence (36) passes the option in and reports it in
+    `ConnectionInfo`. If a later resize moves the desktop off the bounding box, the layout
+    PDU falls back to one monitor. Tests: three unit tests in `connection.rs`
+    (`a_side_by_side_layout_is_adopted_with_its_bounding_box` and two more) and macrdp's
+    `conn_test::a_two_monitor_client_gets_its_monitor_layout`. Upstream candidate.
+    **Mid-session layouts (2026-11-25, branch `macrdp-mm-live-layout`):**
+    `Acceptor::set_monitor_layout(Option<Vec<Monitor>>)` gives a deactivation-reactivation
+    acceptor the layout the session now serves (same checks, `reactivation_monitor_layout`;
+    test `a_reactivation_keeps_a_new_layout_only_when_it_can_be_served`). Server (36) calls it
+    before each reactivation with `RdpServerDisplay::monitor_layout()` (a new trait method,
+    default `None`). Without it, a reactivation after the client changed its layout sent the
+    connect-time layout, and mstsc drew both monitors on one screen.
 
 ### Testing
 
@@ -517,6 +559,12 @@ Every `ironrdp-*` crate comes from the same fork rev, so the git crates that dep
     and **does not register per-channel routing** — `tunnel_for_outgoing_channel`
     stays `None` and `process()` keeps accepting the channels' data over TCP. macrdp
     routes the data itself.
+
+    **`request_soft_sync_lists(lists)`** (2026-11-24, clintcan/IronRDP#4): the same with one
+    channel list per tunnel, for server (12)'s two tunnels (lossy audio on `LOSSY_UDP`, EGFX on
+    `RELIABLE_UDP`); `request_soft_sync` now calls it with one list. It also rejects a tunnel or a
+    channel named twice. Tests: `a_soft_sync_can_name_two_tunnels`,
+    `a_two_tunnel_soft_sync_rejects_a_repeated_tunnel_or_channel`.
 
     Tests: five `request_soft_sync_*` tests in `src/server.rs`'s test module (lossy request
     + response + TCP data still accepted; empty request carries no list; unrequested-tunnel

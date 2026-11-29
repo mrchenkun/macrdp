@@ -45,10 +45,10 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
 --max-client-size WxH     Cap the resolution a client can request on the
                           auto-adopt path (e.g. 2560x1440). A request above the
                           cap is clamped per-dimension and the session is served
-                          at the clamped size. Defense-in-depth resource bound:
-                          without it an authenticated client can request up to
-                          the protocol maximum 8192x8192 — a ~256 MB framebuffer
-                          per frame. Each dimension must be in [200, 8192]. No
+                          at the clamped size. Default 4096x2304: a larger
+                          H.264 frame is above level 5.2, or wider/taller than
+                          mstsc shows (4096).
+                          Each dimension must be in [200, 8192]. No
                           effect with --no-client-resolution or an explicit
                           --width/--height/--hidpi/--virtual-display (those pin
                           the size). Config key: MAX_CLIENT_SIZE.
@@ -103,6 +103,10 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           scroll events too, and a local tool that un-reverses
                           the physical wheel (LinearMouse etc.) doesn't see
                           them. Off by default. macOS-only.
+--enable-mac-pointer-moves  Send the Mac pointer position to the client when the
+                          pointer moves on the Mac (a local mouse or trackpad,
+                          an app that warps it), not by the client's input.
+                          Off by default: tested with mstsc only. macOS-only.
 --keyboard-layout SPEC    Force a keyboard layout for non-US clients instead of
                           auto-detecting it from the client. By default the
                           layout is auto-detected from the client's announced
@@ -122,7 +126,7 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           --enable-h264). Raise it (8–12) for sharper detail if
                           you have bandwidth headroom. With --adaptive-bitrate it
                           is the ceiling, not a fixed target. Config key: BITRATE
-                          (the menu-bar controller's Video tab sets it).
+                          (the menu-bar controller's Media section sets it).
 --keyframe-interval SECS  H.264 periodic keyframe (IDR) interval in seconds
                           (default 2; only with --enable-h264). Safety net for
                           transient decode glitches; fractional values OK.
@@ -221,7 +225,7 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           FreeRDP = /microphone.
                           REQUIRES the "macrdp Microphone" driver to be installed
                           ONCE — macrdp.app bundles it; open the controller →
-                          Settings → Redirection → Microphone → "Install macrdp
+                          Settings → Media → Microphone → "Install macrdp
                           Microphone…" (one admin prompt; Core Audio restarts,
                           briefly interrupting sound). The same place updates or
                           removes it. Without the driver macrdp still receives the
@@ -298,6 +302,9 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           like TCP — but an auto-recovery watchdog de-migrates
                           EGFX back to TCP on a wedge (no more freeze-until-
                           reconnect; audio always rode TCP). Off by default.
+                          With --enable-lossy-audio too, a second (reliable)
+                          tunnel carries the video next to the lossy one for
+                          audio (MACRDP_UDP_SECOND_TUNNEL=0 turns it off).
 --adaptive-bitrate        Opt-in. Congestion-responsive H.264 rate control on
                           both the UDP tunnel and the TCP path (only with
                           --enable-h264): an AIMD controller reads the client's
@@ -327,7 +334,9 @@ packaging side, see [../packaging/README.md](../packaging/README.md).
                           Config keys: STATS_ENDPOINT, STATS_PORT.
 ```
 
-`RUST_LOG=debug` for verbose logging.
+`RUST_LOG=debug` for verbose logging. Under `RUST_LOG`, `rustls=error` is added unless the value
+names `rustls` (mstsc sends the server IP as SNI, and rustls warns about it on each connect). An
+invalid `RUST_LOG` is not used: macrdp logs a warning at start and uses the default filter.
 
 ### Auth hardening (environment variables, on by default)
 

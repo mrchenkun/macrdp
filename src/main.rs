@@ -17,12 +17,15 @@ mod auth_status;
 mod avc444;
 mod camera;
 mod capture;
+#[cfg(target_os = "macos")]
+mod capture_multi;
 mod clipboard;
 mod clipboard_rich;
 mod conn_hooks;
 #[cfg(test)]
 mod conn_test;
 mod cursor;
+mod display_awake;
 #[cfg(target_os = "macos")]
 mod file_promise;
 #[cfg(target_os = "macos")]
@@ -33,8 +36,12 @@ mod h264_sps;
 mod health;
 mod input;
 mod keyboard_layout;
+mod last_size;
 mod lock_activity;
 mod logging;
+mod main_display;
+mod monitor_layout;
+mod multi_monitor;
 mod multitransport;
 mod rdpdr;
 mod reaper;
@@ -44,6 +51,7 @@ mod shield;
 mod stats;
 mod switcher_hud;
 mod usb_redirect;
+mod version;
 mod videotoolbox;
 mod virtual_display;
 
@@ -73,7 +81,7 @@ use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, Codec, CodecProperty, NsCodec, RemoteFxContainer,
 };
 use ironrdp_server::{Credentials, RdpServer};
-use rcgen::{generate_simple_self_signed, CertifiedKey};
+use rcgen::CertifiedKey;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
@@ -180,7 +188,11 @@ fn ensure_screen_recording_access() {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "macrdp", about = "Native RDP server for macOS")]
+#[command(
+    name = "macrdp",
+    about = "Native RDP server for macOS",
+    version = version::version()
+)]
 struct Args {
     /// Address to bind. Defaults to loopback only — pass `0.0.0.0:3390`
     /// explicitly to accept LAN connections. Port 3389 (the standard RDP
@@ -225,6 +237,12 @@ struct Args {
     /// it for comfort. The hotspot stays accurate at any value.
     #[arg(long, default_value_t = 1.0)]
     cursor_scale: f64,
+
+    /// Send the Mac pointer position to the client when the pointer moves on
+    /// the Mac (a local mouse or trackpad, an app that warps it), not by the
+    /// client's input. Off by default: tested with mstsc only. macOS-only.
+    #[arg(long)]
+    enable_mac_pointer_moves: bool,
 
     /// Mac account the client authenticates as. Defaults to $USER. The
     /// password is validated against the local account via PAM (checkpw
@@ -325,6 +343,18 @@ struct Args {
     #[arg(long)]
     virtual_display: bool,
 
+    /// EXPERIMENTAL, IN PROGRESS: serve one remote monitor per client monitor
+    /// (mstsc "Use all my monitors"). The virtual display serves the client's
+    /// primary monitor and macrdp adds one virtual display per other monitor,
+    /// arranged like the client's. Requires --virtual-display; not yet with
+    /// --virtual-display-hidpi, the headless modes (--capture-primary,
+    /// --detach-primary, --shield-primary, --make-primary) or
+    /// --no-client-resolution. Each monitor gets its own capture and H.264
+    /// surface. Not yet: live layout changes, blank recovery. Config:
+    /// MULTI_MONITOR=1. See docs/multi-monitor-design.md.
+    #[arg(long)]
+    multi_monitor: bool,
+
     /// Make the virtual display a Retina-style HiDPI display: the session
     /// size (--width/--height, or the size the client requests) is its pixel
     /// count, and macOS lays the UI out at HALF that in points — so a client
@@ -395,8 +425,8 @@ struct Args {
     shield_primary: bool,
 
     /// Make windows follow you between the local built-in screen and the
-    /// remote virtual display (opt-in; only meaningful with
-    /// --detach-primary/--capture-primary). By default the virtual display
+    /// remote virtual display (opt-in; needs --virtual-display, in plain mode
+    /// or a headless mode). By default the virtual display
     /// is process-lifetime, so on disconnect its windows stay stranded on
     /// the (now off-screen) virtual display — invisible on a laptop's
     /// built-in panel until you reconnect. With this flag, the last-client
@@ -406,6 +436,14 @@ struct Args {
     /// Reuses the same window-gather machinery as the Ctrl+Alt+G hotkey.
     #[arg(long)]
     restore_windows_on_disconnect: bool,
+
+    /// While a client is connected, make the session's primary display the
+    /// Mac's main display (Dock, menu bar, new windows), with the Mac's own
+    /// screen moved aside as a secondary display; give it back on the last
+    /// disconnect. Plain --virtual-display mode (multi-monitor included);
+    /// the headless modes already do this. Config: MAIN_DISPLAY_WHILE_CONNECTED.
+    #[arg(long)]
+    main_display_while_connected: bool,
 
     /// Lock the local macOS session when the last RDP client genuinely
     /// disconnects (opt-in; only meaningful with --detach-primary/
@@ -447,15 +485,24 @@ struct Args {
     #[arg(long)]
     stats_endpoint: bool,
 
-    /// Report network characteristics to the client (MS-RDPBCGR 2.2.14
-    /// auto-detect): RTT probes and bandwidth measurements on the MCS message
-    /// channel, and Network Characteristics Result PDUs the client can show, for
-    /// example in the Windows connection-quality dialog. IronRDP's own
-    /// auto-detect does the work; macrdp ticks it once a second. Only for
-    /// clients that open the message channel. Opt-in (default off). Config:
-    /// NETWORK_AUTODETECT=1.
-    #[arg(long)]
-    network_autodetect: bool,
+    /// Don't report network characteristics to the client. By default macrdp
+    /// does (MS-RDPBCGR 2.2.14 auto-detect): a 256 KiB bandwidth burst and an
+    /// RTT probe while the client logs in, then RTT probes and bandwidth
+    /// measurements on the MCS message channel, and Network Characteristics
+    /// Result PDUs the client can show, for example in the Windows
+    /// connection-quality dialog. Without them mstsc and Windows App can warn
+    /// "Your network might be slow" on a fast LAN. IronRDP's own auto-detect
+    /// does the work; macrdp ticks it once a second. Only for clients that open
+    /// the message channel. Config: NETWORK_AUTODETECT=0.
+    #[arg(long = "no-network-autodetect", action = clap::ArgAction::SetTrue)]
+    no_network_autodetect: bool,
+
+    /// Deprecated/no-op: network auto-detect is now the default. Accepted so
+    /// existing command lines that pass --network-autodetect keep working; use
+    /// --no-network-autodetect to disable.
+    #[arg(long = "network-autodetect", action = clap::ArgAction::SetTrue, hide = true)]
+    #[allow(dead_code)]
+    network_autodetect_compat: bool,
 
     /// Serve the display as H.264 video over the EGFX virtual channel
     /// (MS-RDPEGFX, AVC420) instead of legacy RemoteFx/QOI BitmapUpdates.
@@ -787,8 +834,9 @@ struct Args {
     /// Cap the resolution a client can request on the auto-adopt path
     /// (defense-in-depth resource bound; e.g. 2560x1440). A request above the
     /// cap is clamped per-dimension and the session is served at the clamped
-    /// size. Without it, an authenticated client can request up to the
-    /// protocol maximum 8192x8192 — a ~256 MB BGRA framebuffer per frame.
+    /// size. Default 4096x2304: a larger H.264 frame is above level 5.2 or
+    /// wider/taller than mstsc shows (and 8192x8192 is a ~256 MB BGRA
+    /// framebuffer).
     /// Each dimension must be in the RDP band [200, 8192]. No effect with
     /// --no-client-resolution, or with an explicit --width/--height/--hidpi
     /// on the mirror-primary path (those pin the size; --virtual-display
@@ -1256,6 +1304,142 @@ fn load_pem_cert_and_key(
     Ok((certs, key))
 }
 
+/// What a generated self-signed certificate names (#310): the Mac's host
+/// name as the common name, and as subject alternative names that name with
+/// and without `.local`, `localhost`, the loopback addresses and `ips` (the
+/// Mac's other addresses when the certificate is made; one that changes
+/// later just stops matching). Self-signed, it can't be validated, but a
+/// client that checks or pins names now has the host's to check.
+fn cert_names(
+    hostname: Option<&str>,
+    ips: &[std::net::IpAddr],
+) -> (String, Vec<String>, Vec<std::net::IpAddr>) {
+    let host = hostname.map(str::trim).filter(|h| !h.is_empty());
+    let mut dns: Vec<String> = Vec::new();
+    let mut push = |name: String| {
+        if !dns.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
+            dns.push(name);
+        }
+    };
+    if let Some(h) = host {
+        push(h.to_string());
+        match h.strip_suffix(".local") {
+            Some(short) if !short.is_empty() => push(short.to_string()),
+            _ if !h.contains('.') => push(format!("{h}.local")),
+            _ => {}
+        }
+    }
+    push("localhost".to_string());
+    let mut addrs = vec![
+        std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST),
+        std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+    ];
+    for ip in ips {
+        let usable = match ip {
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                !v6.is_loopback() && !v6.is_unspecified() && (v6.segments()[0] & 0xffc0) != 0xfe80
+            }
+        };
+        if usable && !addrs.contains(ip) {
+            addrs.push(*ip);
+        }
+    }
+    (host.unwrap_or("localhost").to_string(), dns, addrs)
+}
+
+/// How long a generated self-signed certificate is valid. When it expires,
+/// macrdp makes a new one on the next start (see `make_tls_acceptor`).
+const SELF_SIGNED_VALIDITY_DAYS: i64 = 3650;
+
+/// This Mac's host name, if the system will say.
+fn host_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer and its length are valid; gethostname writes at most
+    // that many bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+/// This Mac's interface addresses (an empty list if the query fails).
+fn interface_addrs() -> Vec<std::net::IpAddr> {
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `head` with a list we free with freeifaddrs;
+    // each entry's ifa_addr is null or points at a sockaddr of the family it
+    // names.
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let addr = (*cur).ifa_addr;
+            if !addr.is_null() {
+                match i32::from((*addr).sa_family) {
+                    libc::AF_INET => {
+                        let sin = &*(addr as *const libc::sockaddr_in);
+                        out.push(std::net::IpAddr::from(
+                            u32::from_be(sin.sin_addr.s_addr).to_be_bytes(),
+                        ));
+                    }
+                    libc::AF_INET6 => {
+                        let sin6 = &*(addr as *const libc::sockaddr_in6);
+                        out.push(std::net::IpAddr::from(sin6.sin6_addr.s6_addr));
+                    }
+                    _ => {}
+                }
+            }
+            cur = (*cur).ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+/// A self-signed certificate naming this Mac (see [`cert_names`]), valid for
+/// [`SELF_SIGNED_VALIDITY_DAYS`].
+fn generate_host_cert() -> Result<CertifiedKey> {
+    let (common_name, dns, ips) = cert_names(host_name().as_deref(), &interface_addrs());
+    let mut params = rcgen::CertificateParams::new(dns)?;
+    params
+        .subject_alt_names
+        .extend(ips.into_iter().map(rcgen::SanType::IpAddress));
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, common_name);
+    let now = time::OffsetDateTime::now_utc();
+    // A day back, for a client whose clock is a little behind.
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(SELF_SIGNED_VALIDITY_DAYS);
+    let key_pair = rcgen::KeyPair::generate()?;
+    let cert = params.self_signed(&key_pair)?;
+    Ok(CertifiedKey { cert, key_pair })
+}
+
+/// Whether the persisted self-signed certificate at `cert_path` has expired
+/// (false if it can't be read: loading it reports that).
+fn self_signed_expired(cert_path: &Path) -> bool {
+    let Ok(pem) = fs::read(cert_path) else {
+        return false;
+    };
+    let Some(Ok(der)) = rustls_pemfile::certs(&mut BufReader::new(pem.as_slice())).next() else {
+        return false;
+    };
+    let Ok(parsed) = Certificate::from_der(der.as_ref()) else {
+        return false;
+    };
+    let not_after = parsed.tbs_certificate.validity.not_after.to_system_time();
+    classify_expiry(not_after, std::time::SystemTime::now(), 0) == CertExpiry::Expired
+}
+
 fn generate_and_persist(
     cert_dir: &Path,
     cert_path: &Path,
@@ -1265,8 +1449,7 @@ fn generate_and_persist(
         .with_context(|| format!("create cert dir {}", cert_dir.display()))?;
 
     let CertifiedKey { cert, key_pair } =
-        generate_simple_self_signed(vec!["localhost".to_string()])
-            .context("generate self-signed cert")?;
+        generate_host_cert().context("generate self-signed cert")?;
 
     let cert_pem = cert.pem();
     let key_pem = key_pair.serialize_pem();
@@ -1393,7 +1576,12 @@ fn make_tls_acceptor(
         (None, None) => {
             let cert_path = cert_dir.join("cert.pem");
             let key_path = cert_dir.join("key.pem");
-            if cert_path.exists() && key_path.exists() {
+            if cert_path.exists() && key_path.exists() && self_signed_expired(&cert_path) {
+                // Clients would show it as expired; a new one costs them one
+                // more "trust this certificate?" prompt.
+                warn!(dir = %cert_dir.display(), "the self-signed TLS cert has expired; generating a new one");
+                generate_and_persist(cert_dir, &cert_path, &key_path)?
+            } else if cert_path.exists() && key_path.exists() {
                 info!(dir = %cert_dir.display(), "loading persisted TLS cert");
                 load_pem_cert_and_key(&cert_path, &key_path)?
             } else {
@@ -1997,6 +2185,33 @@ fn detach_restart_on_stuck(stdout_is_tty: bool, env_override: Option<&str>) -> b
     }
 }
 
+/// Installs the overlay, waking the displays between attempts (CGError 1014 while asleep).
+async fn install_overlay<T>(
+    label: &'static str,
+    install: fn(u32) -> Result<T>,
+    vd_id: u32,
+) -> Result<T> {
+    const ATTEMPTS: u32 = 3;
+    let mut attempt = 1;
+    loop {
+        match install(vd_id) {
+            Ok(ovr) => return Ok(ovr),
+            Err(e) if attempt < ATTEMPTS => {
+                warn!(label, attempt, error = %e, "headless overlay install failed; waking the displays and retrying");
+                tokio::task::spawn_blocking(|| {
+                    virtual_display::wake_displays_and_wait(std::time::Duration::from_secs(3))
+                })
+                .await
+                .ok();
+                tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
+                    .await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_primary_overlay_watcher<T: Send + 'static>(
     label: &'static str,
@@ -2020,6 +2235,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
     // auth. A no-op if the screen isn't locked.
     password: Arc<Zeroizing<String>>,
     auto_unlock: bool,
+    // Run when a connection ends within the connect debounce, before its
+    // guard was installed. None: nothing to undo.
+    on_flap: Option<fn()>,
 ) {
     tokio::spawn(async move {
         use std::sync::atomic::Ordering;
@@ -2067,17 +2285,20 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                             label,
                             "connection flapped during debounce — skipping install"
                         );
+                        // Undo what the connection did before the guard was
+                        // installed (--main-display-while-connected arranges
+                        // the displays as the capture starts).
+                        if let Some(cleanup) = on_flap {
+                            tokio::task::spawn_blocking(cleanup);
+                        }
                         was_zero = true;
                         continue;
                     }
-                    match install(vd_id) {
+                    match install_overlay(label, install, virtual_display::current_id(vd_id)).await
+                    {
                         Ok(ovr) => {
                             installed_at = Some(Instant::now());
-                            info!(
-                                label,
-                                "RDP client connected — Mac is now headless via the \
-                                 virtual display"
-                            );
+                            info!(label, "RDP client connected");
                             *slot.lock().expect("overlay mutex poisoned") = Some(ovr);
                             // (--restore-windows-on-disconnect) Auto-gather any
                             // windows stranded on the built-in panel (e.g. swept
@@ -2086,6 +2307,7 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                             // "follow me". Off-thread; the install's reposition has
                             // already settled, so the vd's live bounds are correct.
                             if restore_windows {
+                                let vd_id = virtual_display::current_id(vd_id);
                                 std::thread::spawn(move || {
                                     let moved = restore_gather_windows(vd_id);
                                     if moved > 0 {
@@ -2435,9 +2657,19 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let mut argv = std::env::args().skip(1);
-        if argv.next().as_deref() == Some(virtual_display::SELECT_MODE_ARG) {
-            let spec = argv.next().unwrap_or_default();
-            std::process::exit(virtual_display::run_select_mode_helper(&spec));
+        match argv.next().as_deref() {
+            Some(virtual_display::SELECT_MODE_ARG) => {
+                let spec = argv.next().unwrap_or_default();
+                std::process::exit(virtual_display::run_select_mode_helper(&spec));
+            }
+            // --multi-monitor's display arrangement (see
+            // `virtual_display::arrange_displays`).
+            Some(virtual_display::ARRANGE_ARG) => {
+                let spec = argv.next().unwrap_or_default();
+                let for_session = argv.next().as_deref() == Some(virtual_display::FOR_SESSION_ARG);
+                std::process::exit(virtual_display::run_arrange_helper(&spec, for_session));
+            }
+            _ => {}
         }
     }
     // Build the tokio runtime explicitly so every worker thread starts
@@ -2452,17 +2684,26 @@ fn main() -> Result<()> {
             boost_thread_qos();
         })
         .build()?;
-    rt.block_on(async_main())
+    let result = rt.block_on(async_main());
+    if let Err(e) = &result {
+        // In macrdp.log too, not only on stderr (under launchd a separate
+        // file). Before the log is set up, this does nothing.
+        tracing::error!(error = format!("{e:#}"), "macrdp server stopped");
+    }
+    result
 }
 
-/// Translate a `config.env` (plain `key=value`, the format the menu-bar
-/// controller writes and `packaging/config.env.example` documents) into the
-/// equivalent CLI argv and parse it back into `Args`. This lets the LaunchAgent
-/// launch the *signed* `macrdp` binary directly with a single `--config <file>`
-/// argument — giving macOS Background Task Management a stable Developer-ID
-/// identity to approve once — instead of going through an unsigned wrapper
-/// script that BTM re-flags on every rebuild. Mirrors the old
-/// `packaging/macrdp-launch` translation exactly (same keys, same defaults).
+/// Largest client-requested session without `--max-client-size`, clamped per
+/// dimension like the option. Both limits are measured:
+/// - 36 864 macroblocks (H.264 level 5.2 MaxFS): FreeRDP failed to decode
+///   5120x2880 and showed a black screen; 4096x2304 is exactly the limit.
+/// - 4096 per side: mstsc (Windows 10 19041) showed a black screen at 4112x720
+///   and 1440x4112, and the desktop at 4096x1440 and 1440x4096.
+///
+/// So 3456x2168 (Windows App, Retina, 16-inch MacBook Pro) is kept, and
+/// 5120x2880 becomes 4096x2304.
+const DEFAULT_MAX_CLIENT_SIZE: (u16, u16) = (4096, 2304);
+
 /// Parse a `--max-client-size` spec ("WxH", e.g. "2560x1440") into a
 /// per-dimension cap, validating each dimension against the RDP desktop band
 /// [200, 8192] (MS-RDPBCGR) — the same band the acceptor's sanity check uses,
@@ -2487,6 +2728,14 @@ fn parse_max_client_size(spec: &str) -> Result<(u16, u16), String> {
     Ok((parse_dim(w, "width")?, parse_dim(h, "height")?))
 }
 
+/// Translate a `config.env` (plain `key=value`, the format the menu-bar
+/// controller writes and `packaging/config.env.example` documents) into the
+/// equivalent CLI argv and parse it back into `Args`. This lets the LaunchAgent
+/// launch the *signed* `macrdp` binary directly with a single `--config <file>`
+/// argument — giving macOS Background Task Management a stable Developer-ID
+/// identity to approve once — instead of going through an unsigned wrapper
+/// script that BTM re-flags on every rebuild. Mirrors the old
+/// `packaging/macrdp-launch` translation exactly (same keys, same defaults).
 fn args_from_config(path: &Path) -> Result<Args> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading config file {}", path.display()))?;
@@ -2568,6 +2817,9 @@ fn args_from_config(path: &Path) -> Result<Args> {
     if on("ALT_BACKTICK_SWITCH", false) {
         argv.push("--alt-backtick-switch".into());
     }
+    if on("ENABLE_MAC_POINTER_MOVES", false) {
+        argv.push("--enable-mac-pointer-moves".into());
+    }
     if on("ALT_SPACE_SPOTLIGHT", false) {
         argv.push("--alt-space-spotlight".into());
     }
@@ -2579,6 +2831,9 @@ fn args_from_config(path: &Path) -> Result<Args> {
     }
     if on("RESTORE_WINDOWS_ON_DISCONNECT", false) {
         argv.push("--restore-windows-on-disconnect".into());
+    }
+    if on("MAIN_DISPLAY_WHILE_CONNECTED", false) {
+        argv.push("--main-display-while-connected".into());
     }
     if on("LOCK_ON_DISCONNECT", false) {
         argv.push("--lock-on-disconnect".into());
@@ -2592,8 +2847,8 @@ fn args_from_config(path: &Path) -> Result<Args> {
     if on("STATS_ENDPOINT", false) {
         argv.push("--stats-endpoint".into());
     }
-    if on("NETWORK_AUTODETECT", false) {
-        argv.push("--network-autodetect".into());
+    if !on("NETWORK_AUTODETECT", true) {
+        argv.push("--no-network-autodetect".into());
     }
     if on("CAPTURE_NV12", false) {
         argv.push("--capture-nv12".into());
@@ -2636,6 +2891,9 @@ fn args_from_config(path: &Path) -> Result<Args> {
     }
     if on("ENABLE_LOSSY_AUDIO", false) {
         argv.push("--enable-lossy-audio".into());
+    }
+    if on("MULTI_MONITOR", false) {
+        argv.push("--multi-monitor".into());
     }
     if on("VIRTUAL_DISPLAY", false) {
         argv.push("--virtual-display".into());
@@ -2822,6 +3080,9 @@ fn args_from_config(path: &Path) -> Result<Args> {
         // getenv() in stats::default_port(); bridged like the USB/camera knobs
         // above so STATS_PORT can be set from config.env.
         ("STATS_PORT", "MACRDP_STATS_PORT"),
+        // --multi-monitor: the most monitors a mid-session layout may have
+        // (CaptureDisplay::monitor_count).
+        ("MULTI_MONITOR_MAX", "MACRDP_MULTI_MONITOR_MAX"),
     ] {
         if let Some(val) = cfg.get(cfg_key) {
             if !val.is_empty() {
@@ -2884,7 +3145,7 @@ fn report_auth_failure(
     }
 }
 
-/// How often `--network-autodetect` ticks IronRDP's auto-detect. Each tick
+/// How often network auto-detect ticks IronRDP's auto-detect. Each tick
 /// sends one RTT probe; every 8th starts a bandwidth measurement over the next
 /// 4 ticks; a Network Characteristics Result goes out at most once a second.
 const AUTODETECT_TICK: std::time::Duration = std::time::Duration::from_secs(1);
@@ -2934,23 +3195,13 @@ async fn async_main() -> Result<()> {
         std::process::exit(usb_redirect::run_spike());
     }
 
-    // RUST_LOG (if set) always wins. Otherwise: --verbose turns on debug
-    // everywhere; without it we apply a targeted filter that quiets known
-    // noisy modules:
-    //   - rustls SNI warnings (clients legally put IPs there)
-    //   - the ironrdp_server::encoder "took N ms" timer (fires above 10ms)
-    //   - ironrdp_server::server WARN ("Unexpected share data pdu"); ERRORs
-    //     are still shown — that's where the cert-acceptance "Broken pipe"
-    //     comes from, which we can't suppress without losing real errors.
-    let filter = if let Ok(env) = tracing_subscriber::EnvFilter::try_from_default_env() {
-        env
-    } else if args.verbose {
-        tracing_subscriber::EnvFilter::new("debug")
-    } else {
-        tracing_subscriber::EnvFilter::new(
-            "info,rustls=error,ironrdp_server::encoder=error,ironrdp_server::server=error",
-        )
-    };
+    // RUST_LOG (if set and valid) always wins; see `logging::build_filter`.
+    let mut log_notices = Vec::new();
+    let filter = logging::build_filter(
+        std::env::var("RUST_LOG").ok().as_deref(),
+        args.verbose,
+        &mut log_notices,
+    );
     // Resolve the JSON audit-stream sink (SIEM/SOC): an explicit --audit-file /
     // AUDIT_FILE wins; otherwise MACRDP_AUDIT_JSON=1 enables it at the default
     // `<log-dir-or-~/Library/Logs>/macrdp-audit.log`. Off (None) by default, so the
@@ -2974,6 +3225,10 @@ async fn async_main() -> Result<()> {
         }
     });
     logging::init(filter, args.log_dir.as_deref(), audit_file.as_deref());
+    info!(version = version::version(), "macrdp starting");
+    for w in &log_notices {
+        warn!("{w}");
+    }
 
     // Sweep leftovers from a PRIOR macrdp that died uncleanly (SIGKILL / panic /
     // power-loss skip Drop AND the signal handler, stranding NFS mounts + paste
@@ -3014,6 +3269,28 @@ async fn async_main() -> Result<()> {
         tokio::spawn(crate::stats::serve(port, stats));
     }
 
+    if args.multi_monitor {
+        let conflict = if !args.virtual_display {
+            Some("needs --virtual-display")
+        } else if args.capture_primary
+            || args.detach_primary
+            || args.shield_primary
+            || args.make_primary
+        {
+            Some("doesn't work with the headless modes (--capture-primary, --detach-primary, --shield-primary, --make-primary) yet")
+        } else if args.no_client_resolution {
+            Some("needs the client's resolution (drop --no-client-resolution)")
+        } else {
+            None
+        };
+        if let Some(why) = conflict {
+            return Err(anyhow!("--multi-monitor {why}"));
+        }
+        warn!(
+            "--multi-monitor is EXPERIMENTAL: a multi-monitor client gets one virtual display, \
+             capture and H.264 surface per monitor"
+        );
+    }
     if args.virtual_display_hidpi.is_some() && !args.virtual_display {
         return Err(anyhow!(
             "--virtual-display-hidpi requires --virtual-display"
@@ -3064,14 +3341,29 @@ async fn async_main() -> Result<()> {
              (pick one mechanism for going headless)"
         ));
     }
-    if (args.restore_windows_on_disconnect || args.lock_on_disconnect || args.auto_unlock)
+    if args.main_display_while_connected {
+        if !args.virtual_display {
+            return Err(anyhow!(
+                "--main-display-while-connected needs --virtual-display"
+            ));
+        }
+        if args.detach_primary || args.capture_primary || args.shield_primary || args.make_primary {
+            return Err(anyhow!(
+                "--main-display-while-connected is for plain --virtual-display mode: the \
+                 headless modes (and --make-primary) already make the virtual display main"
+            ));
+        }
+    }
+    if args.restore_windows_on_disconnect && !args.virtual_display {
+        warn!("--restore-windows-on-disconnect has no effect without --virtual-display; ignoring");
+    }
+    if (args.lock_on_disconnect || args.auto_unlock)
         && !(args.detach_primary || args.capture_primary || args.shield_primary)
     {
         warn!(
-            "--restore-windows-on-disconnect / --lock-on-disconnect / \
-             --auto-unlock have no effect without --detach-primary, \
-             --capture-primary or --shield-primary (they need the headless \
-             session watcher); ignoring"
+            "--lock-on-disconnect / --auto-unlock have no effect without \
+             --detach-primary, --capture-primary or --shield-primary (they need \
+             the headless session watcher); ignoring"
         );
     }
     if args.lock_on_disconnect {
@@ -3313,6 +3605,14 @@ async fn async_main() -> Result<()> {
     let physical_main_id: u32 = core_graphics::display::CGDisplay::main().id;
     #[cfg(not(target_os = "macos"))]
     let physical_main_id: u32 = 0;
+    main_display::set_physical_main(physical_main_id);
+
+    // Where the last session size is remembered (virtual display with
+    // client-resolution auto-adopt only; src/last_size.rs).
+    let last_size_path = (args.virtual_display && !args.no_client_resolution)
+        .then(default_cert_dir)
+        .and_then(Result::ok)
+        .map(|dir| last_size::path_in(&dir));
 
     // The client's desktop scale factor, filled by the server per connection;
     // only consulted (and only wired to the server) for --virtual-display-hidpi=auto.
@@ -3330,20 +3630,63 @@ async fn async_main() -> Result<()> {
             let h = args
                 .height
                 .ok_or_else(|| anyhow!("--virtual-display requires --height"))?;
+            // With client-resolution auto-adopt, start at the size the last
+            // client was served, so its next first connect needs no re-mode
+            // (src/last_size.rs).
+            let remembered = last_size_path.as_deref().and_then(|p| {
+                last_size::load(p, args.max_client_size.unwrap_or(DEFAULT_MAX_CLIENT_SIZE))
+            });
+            // A HiDPI panel's shape stays that of the configured size.
+            virtual_display::set_panel_size_px(u32::from(w), u32::from(h));
+            let configured = (w, h);
+            let (w, h) = match remembered {
+                Some((rw, rh)) if (rw, rh) != (w, h) => {
+                    info!(
+                        width = rw,
+                        height = rh,
+                        configured_width = w,
+                        configured_height = h,
+                        "virtual display starts at the last session's size"
+                    );
+                    (rw, rh)
+                }
+                _ => (w, h),
+            };
             // 60 Hz: real displays bottom out around 24 Hz. Refresh rate is
             // metadata here (capture cadence is governed by --fps); pass a
             // safe value so CGVirtualDisplay doesn't reject the mode.
-            let vd = virtual_display::VirtualDisplay::new(
-                u32::from(w),
-                u32::from(h),
-                60,
-                vd_hidpi.capable(),
-                // Before any client: --width/--height are Retina pixels (the
-                // UI at half that), for `auto` too. Each connection then picks
-                // its own UI scale in `CaptureDisplay::sync_virtual_display`.
-                if vd_hidpi.capable() { 2 } else { 1 },
-            )
-            .context("attaching virtual display")?;
+            // Before any client: --width/--height are Retina pixels (the UI at
+            // half that), for `auto` too. Each connection then picks its own
+            // UI scale in `CaptureDisplay::sync_virtual_display`.
+            let create = |(w, h): (u16, u16)| {
+                virtual_display::VirtualDisplay::new(
+                    u32::from(w),
+                    u32::from(h),
+                    60,
+                    vd_hidpi.capable(),
+                    if vd_hidpi.capable() { 2 } else { 1 },
+                )
+            };
+            // The remembered size came from a client: if the display can't be
+            // created at it, forget it and use the configured size, rather
+            // than failing every start until someone deletes the file.
+            let vd = match create((w, h)) {
+                Ok(vd) => vd,
+                Err(e) if (w, h) != configured => {
+                    warn!(
+                        error = format!("{e:#}"),
+                        width = w,
+                        height = h,
+                        "couldn't create the virtual display at the last session's size; \
+                         using the configured size"
+                    );
+                    if let Some(p) = last_size_path.as_deref() {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    create(configured).context("attaching virtual display")?
+                }
+                Err(e) => return Err(e).context("attaching virtual display"),
+            };
             info!(
                 display_id = vd.display_id(),
                 origin = ?vd.origin_pts(),
@@ -3365,6 +3708,7 @@ async fn async_main() -> Result<()> {
     // at (0,0)), so if both are set, only the lazy path runs.
 
     let session_tracker = capture::SessionTracker::default();
+    let headless = args.detach_primary || args.capture_primary || args.shield_primary;
     // (--lock-on-disconnect) Connection activity the pending lock consults so
     // it doesn't fire under a reconnect's handshake. None when the flag is off.
     let lock_activity = args
@@ -3396,6 +3740,7 @@ async fn async_main() -> Result<()> {
             lock_activity.clone(),
             Arc::clone(&password),
             auto_unlock,
+            None,
         );
     } else if args.capture_primary {
         let vd_id = virtual_display
@@ -3415,6 +3760,7 @@ async fn async_main() -> Result<()> {
             lock_activity.clone(),
             Arc::clone(&password),
             auto_unlock,
+            None,
         );
     } else if args.shield_primary {
         let vd_id = virtual_display
@@ -3434,7 +3780,61 @@ async fn async_main() -> Result<()> {
             lock_activity.clone(),
             Arc::clone(&password),
             auto_unlock,
+            None,
         );
+    } else if args.virtual_display
+        && (args.restore_windows_on_disconnect || args.main_display_while_connected)
+    {
+        // Plain --virtual-display: nothing to install on connect; the watcher
+        // moves windows (onto the virtual display on connect, back to the Mac's
+        // screen on disconnect) and, with --main-display-while-connected, gives
+        // the main display back on disconnect (src/main_display.rs; the session
+        // arrangement itself happens when its displays are set up). Lock and
+        // auto-unlock stay headless-only.
+        let vd_id = virtual_display
+            .as_ref()
+            .expect("checked: --virtual-display")
+            .lock()
+            .expect("virtual display mutex poisoned")
+            .display_id();
+        fn no_overlay(_vd_id: u32) -> Result<()> {
+            Ok(())
+        }
+        if args.main_display_while_connected {
+            spawn_primary_overlay_watcher(
+                "windows",
+                vd_id,
+                session_tracker.clone(),
+                Arc::new(std::sync::Mutex::new(None::<main_display::Guard>)),
+                main_display::Guard::install,
+                // Windows open on the virtual display while it's main; bring
+                // them back to the Mac's screen on disconnect (and onto the
+                // virtual display on connect), or they'd be stranded there.
+                true,
+                physical_main_id,
+                None,
+                Arc::clone(&password),
+                false,
+                Some(main_display::restore),
+            );
+        } else {
+            spawn_primary_overlay_watcher(
+                "windows",
+                vd_id,
+                session_tracker.clone(),
+                Arc::new(std::sync::Mutex::new(None::<()>)),
+                no_overlay,
+                true,
+                physical_main_id,
+                None,
+                Arc::clone(&password),
+                false,
+                None,
+            );
+        }
+        if args.make_primary {
+            warn!("--make-primary is ignored with --restore-windows-on-disconnect in plain mode");
+        }
     } else if args.make_primary {
         let vd_id = virtual_display
             .as_ref()
@@ -3489,13 +3889,20 @@ async fn async_main() -> Result<()> {
     //   - primary panel with override: use the override + main geometry.
     let (width, height, capture_display_id, screen_size_pts) = if let Some(vd) = &virtual_display {
         let vd = vd.lock().expect("virtual display mutex poisoned");
-        // Both required earlier, so the unwraps can't fire.
-        let w = args
-            .width
-            .expect("checked above when --virtual-display set");
-        let h = args
-            .height
-            .expect("checked above when --virtual-display set");
+        // The size the display was created at: the last session's (see
+        // last_size.rs) or --width/--height, both required earlier.
+        let (w, h) = match vd.mode_px() {
+            (pw, ph) if pw > 0 && ph > 0 => (
+                u16::try_from(pw).unwrap_or(u16::MAX),
+                u16::try_from(ph).unwrap_or(u16::MAX),
+            ),
+            _ => (
+                args.width
+                    .expect("checked above when --virtual-display set"),
+                args.height
+                    .expect("checked above when --virtual-display set"),
+            ),
+        };
         // Re-query CGDisplayBounds rather than trusting the cached
         // values from VirtualDisplay creation: if --make-primary
         // moved the display to (0, 0), the cached size is fine but
@@ -3618,6 +4025,7 @@ async fn async_main() -> Result<()> {
     crate::input::set_alt_tab_switch(args.alt_tab_switch);
     crate::input::set_alt_backtick_switch(args.alt_backtick_switch);
     crate::input::set_alt_space_spotlight(args.alt_space_spotlight);
+    crate::cursor::moves::set_enabled(args.enable_mac_pointer_moves);
     crate::input::set_alt_q_quit(args.alt_q_quit);
     crate::input::set_app_switcher_hud(args.app_switcher_hud);
     crate::input::set_map_ctrl_to_cmd(args.map_ctrl_to_cmd);
@@ -3689,6 +4097,9 @@ async fn async_main() -> Result<()> {
     // EGFX/H.264 video pipeline (macOS-only; opt-in via --enable-h264). One
     // clone drives the builder's GfxServerFactory (protocol side); another
     // rides on CaptureDisplay, where the capture loop feeds it BGRA frames.
+    // --multi-monitor: written by `MonitorLayoutHook` when a client connects.
+    let session_layout: multi_monitor::SessionLayout = Arc::default();
+    let active_monitors: multi_monitor::ActiveMonitors = Arc::default();
     #[cfg(target_os = "macos")]
     let gfx = args.enable_h264.then(|| {
         h264::Gfx::new(
@@ -3705,6 +4116,7 @@ async fn async_main() -> Result<()> {
             congestion_retransmits.clone(),
             link_rtt_ms.clone(),
         )
+        .with_session_layout(session_layout.clone())
     });
 
     // On-change keyframes are off by default; --keyframe-on-change opts in.
@@ -3727,6 +4139,11 @@ async fn async_main() -> Result<()> {
     // puts that connection's flag into this slot.
     let display_suppressed = capture::SuppressedFlag::default();
 
+    // Armed by the capture loop before a reactivation it triggers; cleared per
+    // connection by `conn_hooks::AdoptResetHook` so a flag the previous client
+    // left behind can't leak into the next one.
+    let suppress_next_adopt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
     let display = CaptureDisplay {
         desktop_size: desktop_size.clone(),
         auto_size,
@@ -3741,8 +4158,13 @@ async fn async_main() -> Result<()> {
         cursor_scale: args.cursor_scale,
         // Only attach the tracker when the watchdog needs it. Saves
         // a useless atomic increment/decrement per session otherwise.
-        session_tracker: (args.detach_primary || args.capture_primary || args.shield_primary)
+        // Headless modes, and plain --virtual-display with
+        // --restore-windows-on-disconnect, count sessions for their watcher.
+        session_tracker: (headless
+            || (args.virtual_display
+                && (args.restore_windows_on_disconnect || args.main_display_while_connected)))
             .then(|| session_tracker.clone()),
+        headless,
         #[cfg(target_os = "macos")]
         gfx: gfx.clone(),
         keyframe_on_change,
@@ -3754,14 +4176,25 @@ async fn async_main() -> Result<()> {
         // MS-RDPEDISP monitor-layout PDU) — the counterpart to the
         // connect-time auto-adopt above. See `CaptureDisplay::request_layout`.
         pending_resize: capture::PendingResize::new(),
-        max_client_size: args
-            .max_client_size
-            .map(|(width, height)| ironrdp_server::DesktopSize { width, height }),
-        suppress_next_adopt: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        max_client_size: {
+            let (width, height) = args.max_client_size.unwrap_or(DEFAULT_MAX_CLIENT_SIZE);
+            Some(ironrdp_server::DesktopSize { width, height })
+        },
+        suppress_next_adopt: Arc::clone(&suppress_next_adopt),
         // Shared so a live client resize can re-mode the display; None on
         // the mirror-primary path (no virtual display to re-mode).
         virtual_display: virtual_display.clone(),
         vd_hidpi: vd_hidpi.clone(),
+        session_layout: session_layout.clone(),
+        last_size_path: last_size_path.clone(),
+        active_monitors: active_monitors.clone(),
+        extra_displays: args.multi_monitor.then(|| {
+            Arc::new(std::sync::Mutex::new(
+                multi_monitor::ExtraDisplays::default()
+                    .with_main_while_connected(args.main_display_while_connected),
+            ))
+        }),
+        main_display_while_connected: args.main_display_while_connected,
         pointer_ui_scale: Arc::new(std::sync::atomic::AtomicU32::new(vd_hidpi.ui_scale())),
         // Shared so a live re-mode can re-assert the gamma blanking (a re-mode
         // resets gamma → the panel un-blanks). Only for --capture-primary.
@@ -3781,15 +4214,16 @@ async fn async_main() -> Result<()> {
 
     // Shared cell the server fills with the connecting client's keyboard-layout
     // id, for auto-detecting a non-US layout when --keyboard-layout isn't given.
-    let keyboard_layout_klid: crate::input::SharedKeyboardLayout =
-        std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let keyboard_layout_klid: crate::input::SharedKeyboardLayout = Default::default();
     let input_handler = MacInputHandler::new(
         desktop_size.clone(),
         capture_display_id,
         click_signal,
         args.keyboard_layout.clone(),
         Some(keyboard_layout_klid.clone()),
-    )?;
+    )?
+    .with_active_monitors(active_monitors.clone());
+    let release_handle = input_handler.release_handle();
     let cliprdr: Box<dyn ironrdp_server::CliprdrServerFactory> = {
         #[cfg(target_os = "macos")]
         {
@@ -3871,14 +4305,18 @@ async fn async_main() -> Result<()> {
     // rejection stops the rest seeing the connection):
     // - auth hardening (Tier 1.2): per-IP rate-limit + lockout + audit log. On by
     //   default (MACRDP_CONN_GUARD=0 disables);
+    // - an authenticated client keeps the displays awake ahead of its session;
     // - with --lock-on-disconnect, reconnect activity, so a pending lock holds for
     //   a client still handshaking;
     // - the client's keyboard-layout id, for the input handler to auto-select a
     //   matching non-US layout when --keyboard-layout is unset.
     // - the input-reset flag, so the input handler clears held modifiers and
-    //   buttons once per served connection.
+    //   buttons once per served connection;
+    // - the input release, so keys, buttons and modifiers still down are
+    //   released when a connection ends.
     let mut hooks: Vec<Box<dyn ironrdp_server::ConnectionHandler>> = Vec::new();
     hooks.extend(auth_guard::AuthGuardHandler::from_env());
+    hooks.push(Box::new(display_awake::AwakeHook));
     if let Some(activity) = &lock_activity {
         hooks.push(Box::new(lock_activity::ActivityHook(Arc::clone(activity))));
     }
@@ -3888,10 +4326,18 @@ async fn async_main() -> Result<()> {
     hooks.push(Box::new(conn_hooks::InputResetHook(
         input::modifier_reset_handle(),
     )));
+    hooks.push(Box::new(conn_hooks::InputReleaseHook(release_handle)));
+    hooks.push(Box::new(conn_hooks::AdoptResetHook(suppress_next_adopt)));
     // `--virtual-display-hidpi=auto` sizes the virtual display from the
     // desktop scale factor the connecting client announces.
     if matches!(vd_hidpi, virtual_display::HidpiPolicy::Auto(_)) {
         hooks.push(Box::new(conn_hooks::DesktopScaleHook(client_scale_factor)));
+    }
+    // --multi-monitor: the layout each connection adopted, for the display.
+    if args.multi_monitor {
+        hooks.push(Box::new(conn_hooks::MonitorLayoutHook(
+            session_layout.clone(),
+        )));
     }
     // With --stats-endpoint, clear the per-session stats when a connection ends.
     if let Some(stats) = stats::global() {
@@ -3903,21 +4349,16 @@ async fn async_main() -> Result<()> {
     // that size from the start (Demand Active); the CaptureDisplay's
     // `request_initial_size` then adopts it into the shared `desktop_size` that
     // capture, input scaling, and the H.264 pipeline all read. The value is the
-    // ceiling (--max-client-size, defense-in-depth; the clamp is per dimension),
-    // or MS-RDPBCGR's own 8192 maximum.
-    let honor_client_size = auto_size.then(|| match args.max_client_size {
-        Some((width, height)) => {
-            info!(
-                max_w = width,
-                max_h = height,
-                "client-requested session size capped at the operator maximum"
-            );
-            ironrdp_server::DesktopSize { width, height }
-        }
-        None => ironrdp_server::DesktopSize {
-            width: 8192,
-            height: 8192,
-        },
+    // ceiling (--max-client-size, or DEFAULT_MAX_CLIENT_SIZE; the clamp is per
+    // dimension).
+    let honor_client_size = auto_size.then(|| {
+        let (width, height) = args.max_client_size.unwrap_or(DEFAULT_MAX_CLIENT_SIZE);
+        info!(
+            max_w = width,
+            max_h = height,
+            "client-requested session size capped"
+        );
+        ironrdp_server::DesktopSize { width, height }
     });
     if args.max_client_size.is_some() && !auto_size {
         warn!(
@@ -3972,6 +4413,7 @@ async fn async_main() -> Result<()> {
         .with_gfx_factory(gfx_factory)
         .with_connection_handler(Some(Box::new(conn_hooks::ConnectionHooks::new(hooks))))
         .with_honor_client_desktop_size(honor_client_size)
+        .with_honor_client_monitor_layout(args.multi_monitor)
         .with_auto_reconnect_cookie(auto_reconnect_cookie.flatten())
         // macrdp is a single console session: a new authenticated client takes it
         // over. Without this the default (Queue) leaves the second client hanging
@@ -4121,15 +4563,15 @@ async fn async_main() -> Result<()> {
         None
     };
 
-    // Network auto-detect (--network-autodetect). IronRDP's AutoDetectManager
+    // Network auto-detect (default on; --no-network-autodetect). IronRDP's AutoDetectManager
     // sends the RTT probes, brackets ordinary traffic for the bandwidth
     // measurement and reports the results; it only needs a periodic tick.
-    if args.network_autodetect {
+    if !args.no_network_autodetect {
         server.enable_autodetect();
         spawn_autodetect_ticker(server.event_sender().clone(), AUTODETECT_TICK);
         info!(
             tick_ms = AUTODETECT_TICK.as_millis() as u64,
-            "network auto-detect enabled (--network-autodetect): RTT and bandwidth are measured and \
+            "network auto-detect enabled (default; --no-network-autodetect to disable): RTT and bandwidth are measured and \
              reported to clients that open the message channel"
         );
     }
@@ -4290,7 +4732,21 @@ mod auto_unlock_submission_budget_tests {
 
 #[cfg(test)]
 mod max_client_size_tests {
-    use super::parse_max_client_size;
+    use super::{parse_max_client_size, DEFAULT_MAX_CLIENT_SIZE};
+
+    #[test]
+    fn the_default_cap_fits_h264_level_5_2() {
+        // Level 5.2 MaxFS: 36 864 macroblocks of 16x16.
+        let (w, h) = DEFAULT_MAX_CLIENT_SIZE;
+        let mbs = u32::from(w).div_ceil(16) * u32::from(h).div_ceil(16);
+        assert!(mbs <= 36_864, "{w}x{h} = {mbs} macroblocks");
+        // mstsc (Windows 10) shows no frame wider or taller than 4096.
+        assert!(w <= 4096 && h <= 4096);
+        // A 5K client (the broken case) is clamped to it; a Retina 16-inch
+        // MacBook Pro request is kept.
+        assert_eq!((5120u16.min(w), 2880u16.min(h)), (4096, 2304));
+        assert_eq!((3456u16.min(w), 2168u16.min(h)), (3456, 2168));
+    }
 
     #[test]
     fn parses_wxh() {
@@ -4381,6 +4837,38 @@ mod config_tests {
         fs::remove_file(&p).ok();
         let p = write_temp("rs0", "REVERSE_SCROLL=0\n");
         assert!(!args_from_config(&p).unwrap().reverse_scroll);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn multi_monitor_config_bridge() {
+        let p = write_temp("mm1", "MULTI_MONITOR=1\nVIRTUAL_DISPLAY=1\n");
+        let a = args_from_config(&p).unwrap();
+        assert!(a.multi_monitor && a.virtual_display);
+        fs::remove_file(&p).ok();
+        let p = write_temp("mm0", "VIRTUAL_DISPLAY=1\n");
+        assert!(!args_from_config(&p).unwrap().multi_monitor);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn network_autodetect_is_on_unless_the_config_turns_it_off() {
+        for (name, body, off) in [
+            ("na-unset", "ENABLE_H264=1\n", false),
+            ("na-1", "NETWORK_AUTODETECT=1\n", false),
+            ("na-0", "NETWORK_AUTODETECT=0\n", true),
+        ] {
+            let p = write_temp(name, body);
+            assert_eq!(
+                args_from_config(&p).unwrap().no_network_autodetect,
+                off,
+                "{body}"
+            );
+            fs::remove_file(&p).ok();
+        }
+        // The old opt-in flag still parses, and changes nothing.
+        let p = write_temp("na-flag", "EXTRA_FLAGS=\"--network-autodetect\"\n");
+        assert!(!args_from_config(&p).unwrap().no_network_autodetect);
         fs::remove_file(&p).ok();
     }
 
@@ -4657,6 +5145,107 @@ mod tls_tests {
         fs::write(&key_path, ck.key_pair.serialize_pem()).unwrap();
         fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
         (cert_path, key_path)
+    }
+
+    #[test]
+    fn a_generated_cert_names_the_host() {
+        use std::net::IpAddr;
+        let lan: IpAddr = "192.168.0.228".parse().unwrap();
+        let zt: IpAddr = "10.241.176.121".parse().unwrap();
+        let v6: IpAddr = "2001:db8::5".parse().unwrap();
+        let skipped: [IpAddr; 4] = [
+            "127.0.0.1".parse().unwrap(),
+            "169.254.3.4".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+        ];
+        let mut ips = vec![lan, zt, v6, lan];
+        ips.extend(skipped);
+        let (cn, dns, addrs) = cert_names(Some("Clints-Mac-mini.local"), &ips);
+        assert_eq!(cn, "Clints-Mac-mini.local");
+        assert_eq!(
+            dns,
+            ["Clints-Mac-mini.local", "Clints-Mac-mini", "localhost"]
+        );
+        assert_eq!(
+            addrs,
+            [
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "::1".parse().unwrap(),
+                lan,
+                zt,
+                v6
+            ]
+        );
+        // A bare name gets its .local form; no name falls back to localhost.
+        assert_eq!(
+            cert_names(Some("mini"), &[]).1,
+            ["mini", "mini.local", "localhost"]
+        );
+        let (cn, dns, _) = cert_names(None, &[]);
+        assert_eq!(
+            (cn.as_str(), dns),
+            ("localhost", vec!["localhost".to_string()])
+        );
+    }
+
+    #[test]
+    fn the_generated_cert_carries_the_names_and_a_finite_life() {
+        let ck = generate_host_cert().expect("generate");
+        let parsed = Certificate::from_der(ck.cert.der().as_ref()).expect("parse");
+        let validity = &parsed.tbs_certificate.validity;
+        let life = validity
+            .not_after
+            .to_system_time()
+            .duration_since(validity.not_before.to_system_time())
+            .unwrap();
+        let days = life.as_secs() / 86_400;
+        assert!((3650..=3652).contains(&days), "validity {days} days");
+        let pem = ck.cert.pem();
+        let der = rustls_pemfile::certs(&mut BufReader::new(pem.as_bytes()))
+            .next()
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(der.as_ref()).into_owned();
+        assert!(text.contains("localhost"), "no localhost SAN");
+        // iPAddress SAN [7] for 127.0.0.1: tag 0x87, length 4, the address.
+        assert!(
+            der.as_ref()
+                .windows(6)
+                .any(|w| w == [0x87, 4, 127, 0, 0, 1]),
+            "no 127.0.0.1 address SAN"
+        );
+        if let Some(host) = host_name() {
+            assert!(
+                text.contains(host.trim()),
+                "the host name {host} is missing"
+            );
+        }
+    }
+
+    #[test]
+    fn an_expired_self_signed_cert_is_noticed() {
+        let dir = unique_dir("expired");
+        let write = |name: &str, not_after: time::OffsetDateTime| {
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params.not_before = not_after - time::Duration::days(30);
+            params.not_after = not_after;
+            let key = rcgen::KeyPair::generate().unwrap();
+            let path = dir.join(name);
+            fs::write(&path, params.self_signed(&key).unwrap().pem()).unwrap();
+            path
+        };
+        let now = time::OffsetDateTime::now_utc();
+        assert!(self_signed_expired(&write(
+            "old.pem",
+            now - time::Duration::days(1)
+        )));
+        assert!(!self_signed_expired(&write(
+            "new.pem",
+            now + time::Duration::days(1)
+        )));
+        assert!(!self_signed_expired(&dir.join("missing.pem")));
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
