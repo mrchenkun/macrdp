@@ -6,7 +6,7 @@
 
 A native RDP server for macOS, written in Rust on top of [IronRDP]. Connect from `mstsc`, the Windows App / Microsoft Remote Desktop, or FreeRDP and drive your Mac — authenticated against your local Mac account (NLA/CredSSP, TLS). What you get:
 
-- **Desktop:** H.264 video (hardware-encoded, opt-in, with optional adaptive bitrate) or legacy bitmaps; keyboard (non-US layouts auto-detected) and mouse with the real cursor shape; the session follows your client's resolution.
+- **Desktop:** H.264 video (hardware-encoded, on by default, with optional adaptive bitrate) or legacy bitmaps; keyboard (non-US layouts auto-detected) and mouse with the real cursor shape; the session follows your client's resolution.
 - **Clipboard & files:** text, images and rich text both ways; copy files and folders between Mac and Windows.
 - **Audio:** Mac audio to the client; the client's microphone as a real Mac input device *(experimental)*.
 - **Devices from the client:** drives mounted in Finder (read-write), smart cards for macOS apps, the webcam as a real Mac camera, and USB devices *(experimental)*.
@@ -18,10 +18,13 @@ This is the macOS equivalent of `xrdp`. Not a client, not a VNC bridge.
 
 v0 — daily-driver usable on a trusted LAN and over a VPN (ZeroTier, high-latency and mobile links included). Scope and limits: [Production readiness](#production-readiness).
 
-**Latest: [v0.12.0](https://github.com/clintcan/macrdp/releases/latest)** — four security fixes, a quicker first connect after a restart, HiDPI with multi-monitor, the Dock and menu bar on the remote screen (`--main-display-while-connected`), and the camera back in the DMG.
+**Latest: [v0.15.0](https://github.com/clintcan/macrdp/releases/latest)** — H.264 video by default, keys released in another window no longer stay down, and macrdp built on current upstream IronRDP.
 
 **Recent releases**
 
+- **v0.14.0** (2026-12-04) — sharp text over H.264, sound about 25 ms sooner, steadier blank recovery on Windows 10 mstsc
+- **v0.13.0** (2026-12-01) — snappier sessions (no longer a background daemon), a faster first connect, a simpler controller with a user manual
+- **v0.12.0** (2026-11-27) — four security fixes, a quicker first connect after a restart, HiDPI with multi-monitor, the Dock and menu bar on the remote screen
 - **v0.11.2** (2026-11-25) — USB redirection works again (broken since v0.10.10), and quieter logs
 - **v0.11.1** (2026-11-25) — multi-monitor follows the client's monitor changes; a multi-monitor capture leak fixed
 - **v0.11.0** (2026-11-25) — multi-monitor sessions (experimental), connection quality by default, windows that follow you
@@ -95,8 +98,8 @@ Then connect from a client to `<your-mac-ip>:3390` with your Mac username and pa
 Common flags to try next (full reference: [docs/configuration.md](docs/configuration.md)):
 
 ```bash
-./macrdp --enable-h264                      # H.264 video — crisper AND lighter than the default bitmaps
-./macrdp --enable-h264 --adaptive-bitrate   # + congestion-responsive rate control (recommended off-LAN)
+./macrdp --adaptive-bitrate                 # congestion-responsive H.264 rate control (recommended off-LAN)
+./macrdp --no-h264                          # legacy bitmaps only, not H.264
 ./macrdp --bind 0.0.0.0:3390                # accept LAN connections (keep it OFF public IPs)
 ./macrdp --virtual-display --width 2560 --height 1440   # headless second desktop; local screen untouched
 ./macrdp --map-ctrl-to-cmd                  # Windows Ctrl+C/V/X muscle memory drives macOS copy/paste
@@ -182,9 +185,15 @@ This was done to scratch an itch. There are practically no active open source RD
 
 ## Support this project
 
-macrdp is free and open source. If it's helped you out, you can buy me a coffee to help me get through the bumps — totally optional, no pressure.
+macrdp is free and open source, built and maintained by one person in their spare time. If it's helped you out, support is welcome — totally optional, no pressure.
 
 - ☕ **[Buy me a coffee on Ko-fi](https://ko-fi.com/clintcan)**
+
+It goes to what keeps macrdp working: the Apple developer membership that signs and notarizes every release, the Windows, Mac and mobile clients and USB devices it's tested against, and the time spent tracking down client-specific bugs and contributing fixes upstream to [IronRDP].
+
+**Using macrdp at work?** If your team or an MSP relies on it, a sponsorship helps keep it maintained and secure. Get in touch through the Ko-fi page to talk about sponsoring, the issues that matter most to your team, or a supported build.
+
+Other ways to help, just as welcome: report bugs with your client and its version, test releases with a client you use, or send a pull request (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## License
 

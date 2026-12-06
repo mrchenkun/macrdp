@@ -4,6 +4,90 @@ What each release delivered, newest first. (This is the narrative version —
 see the [GitHub releases](https://github.com/clintcan/macrdp/releases) for
 tags, dates, and downloadable artifacts.)
 
+## v0.15.0 — H.264 by default
+
+New installs and command-line users now get H.264 video, which needs far less bandwidth than bitmaps once the screen moves and enables lossless text, adaptive bitrate and blank recovery. Keys released in another window no longer stay down, and macrdp now builds on current upstream IronRDP.
+
+- **H.264 is on by default, thanks @rophy (#353).** `--no-h264` (config `ENABLE_H264=0`) serves bitmaps only; `--enable-h264` is still accepted and does nothing. **Existing controller installs keep bitmaps:** their config has `ENABLE_H264=0` written in it, so nothing changes silently. To switch, turn on *H.264 video* in the controller's Settings → Video. Clients without H.264 (Windows App for Android) still get bitmaps automatically.
+- **A key released in another window no longer stays down, thanks @rophy (#351).** mstsc and FreeRDP send no key-up for a key released while their window has no focus; when they get the focus back, macrdp now releases the keys it still thought were held.
+- **FreeRDP mouse wheel, thanks @rophy (#346).** Wheel values from FreeRDP's advanced-input channel are scaled and oriented like the normal input path.
+- **IronRDP updated (#350).** macrdp now builds on upstream IronRDP `fc998f1c`. Seven of macrdp's changes to IronRDP are now upstream, leaving 15 (see `docs/ironrdp-divergences.md`).
+- **Docs:** Blank is the recommended screen mode over Detach (it connects faster and lets the Mac lock); a security policy and a contributing guide.
+
+**Verified before release**
+
+- CI green on Linux and macOS (fmt, clippy, all tests, `cargo deny`, the IronRDP pin guard).
+- On the Mac mini with #350 (2026-12-04/05): Windows 11 mstsc with AAC over the lossy UDP tunnel, a live resize, a USB Xbox controller, the camera, and the clipboard (text, formatted text, files); Windows App for Android (graphics pipeline declined, bitmap updates, rotation); a client takeover.
+- Drive redirection: an automated read/write/rename/delete run with FreeRDP (byte-exact 5 MB read and 3 MB write), and mounted on the mini.
+- Microphone end to end from FreeRDP on a MacBook to the mini's virtual microphone (Voice Memos recorded and played back). FreeRDP's macOS client needs `/microphone:sys:mac,channel:2` up to FreeRDP 3.34.1 (fixed upstream after it).
+- #351 and #353: rophy's live tests (Windows 10 mstsc, FreeRDP), plus fmt, clippy and the tests here; not yet run on the mini.
+- **No 48-hour soak for this release.**
+
+**Known issues**
+
+- mstsc with **Smart sizing** on can squeeze a multi-monitor session into one monitor's width; turn Smart sizing off (see the manual).
+- Multi-monitor: the Detach and Blank modes and Windows App for macOS are untested with several monitors.
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+
+## v0.14.0 — Sharp text over H.264, sound sooner, steadier blank recovery
+
+Text and UI stay sharp over H.264: once the screen is quiet, macrdp re-sends the changed text tiles losslessly. Sound reaches the client about 25 ms sooner, and blank recovery no longer disturbs a healthy Windows 10 mstsc session. All four changes are by @rophy.
+
+- **Lossless text, on by default, thanks @rophy (#341).** H.264 blurs small text and thin lines. When the screen goes quiet, macrdp now sends the tiles that changed again with ClearCodec, which is lossless, so text, icons and UI edges come out exact. It works on single-monitor sessions; it's off for multi-monitor, `--capture-nv12` and H.264 over the lossy UDP tunnel, and `--no-lossless-text` (`LOSSLESS_TEXT=0`) turns it off. Every H.264 frame now also tells the client which tiles changed.
+- **Sound about 25 ms sooner, thanks @rophy (#344).** The resampler now processes each ScreenCaptureKit audio buffer as soon as it arrives instead of waiting for part of the next one, and its own delay dropped from 11.7 ms to 3.3 ms. Measured on FreeRDP: 23–27 ms less from a sound starting to the client receiving it.
+- **Blank recovery leaves a healthy Windows 10 mstsc alone, thanks @rophy (#342).** Windows 10 mstsc mixes zero and nonzero render times in its reports while it shows the desktop, which blank recovery read as a black screen: 10 of 40 fresh connects were needlessly re-handshaked and one was dropped. For mstsc-class clients (graphics capabilities up to V10.6) the detector now counts nonzero reports instead of needing three in a row; Windows App for macOS keeps the stricter rule, so a real blank on it is still recovered.
+- **Blank recovery no longer loses an armed attempt, thanks @rophy (#343).** A recovery armed while the capture was throttled (the keyframe drain, the frame-rate floor) was counted but never ran, so the last attempt could be lost and a black session stayed black.
+- **Dependency update: `pin-project-lite` 0.2.19.** 0.2.17 was yanked from crates.io; nothing in macrdp was affected.
+
+**Verified before release**
+
+- CI green on Linux and macOS (fmt, clippy, all tests, `cargo deny`, the IronRDP pin guard).
+- Lossless text: live on the Mac mini with Windows App for macOS at 2× (Retina).
+- Blank recovery: 40 Windows 10 mstsc connects with no false recovery (rophy); the recovered attempts, 10 of 10 on mstsc (rophy).
+- Audio: rophy's FreeRDP measurements; Windows 11 mstsc with AAC over the lossy UDP tunnel on a MacBook (2026-12-03).
+- Windows App for Android connected and stayed connected (graphics pipeline declined, bitmap updates) on 2026-12-03.
+- **No 48-hour soak for this release.**
+
+**Known issues**
+
+- mstsc with **Smart sizing** on can squeeze a multi-monitor session into one monitor's width; turn Smart sizing off (see the manual).
+- Multi-monitor: the Detach and Blank modes and Windows App for macOS are untested with several monitors.
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+
+## v0.13.0 — Snappier sessions, a faster first connect, a simpler controller
+
+macrdp now runs as an interactive app instead of a background daemon, so its timers fire on time. The first connect after a restart shows the desktop about 2 s sooner. The controller has a simpler settings window and a user manual. Plus a round of keyboard, audio, clipboard and display fixes.
+
+- **The server ran as a background daemon (#331, #335, #339).** Without a `ProcessType`, launchd started macrdp's LaunchAgent as a daemon, and macOS then ran its timers late. A 33 ms wait woke 70 ms late on an M5 and 113 ms late on an M1, against 4–8 ms now. That covered every timer: the frames that push the last keystroke through mstsc's buffer, the cursor poll, audio and bitrate. A server started from a terminal never showed it. The controller updates an older install's plist itself and keeps its environment variables; launchd uses the new one from the next login, or from the controller's Start or Restart. Found by SferaDev; the fix and the testing are ours.
+- **A faster first connect (#337, #338).** The display setup (re-sizing and arranging the virtual displays, starting capture) now runs alongside the connection's handshake instead of before it. On a two-monitor mstsc connect, the video channel is ready at about 1.4 s instead of 7 s, and the desktop appears at about 5 s instead of 7.5 s. `MACRDP_FAST_CONNECT=0` restores the old order. Testing it found and fixed three problems:
+  - audio that started during the setup could stay silent for the whole session;
+  - mstsc restarting its graphics handshake mid-session left the desktop black (an older bug that fast connect made more likely);
+  - the start-up keyframes were read as congestion on a fast link.
+- **A simpler controller (#324) and a user manual (#325).** The settings window has five sections, with Start, Stop and Restart in it. [docs/user-manual.md](user-manual.md) covers install, connecting, every setting (with screenshots) and troubleshooting.
+- **Keyboard fixes, thanks @rophy (#317, #318, #321, #326, #327).**
+  - Held keys are released when a connection ends.
+  - Ctrl+key and translated characters no longer leave a key down under a non-US layout.
+  - A Windows client's French or British layout types the Windows layout.
+  - Num Lock follows the client, and the keypad navigates when it's off.
+- **No audio sent while nothing plays, thanks @rophy (#329).** An idle session with sound enabled no longer streams about 180 KB/s of silence.
+- **Blank mode keeps the Dock and hot corners, thanks @antonmos (#323, #328).** Hidden panels now go above the virtual display, so a right-side Dock and all four hot corners work, also after a resize.
+- **Fixed: zeros in a pasted file (#330).** A client may answer a file-chunk request with fewer bytes than asked; the rest of the chunk was left as zeros. macrdp now asks again for the remainder.
+- **Dependency update: `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620).** The advisory concerns only its AVX-512 backend on x86, which macrdp never enables (it builds for Apple Silicon with default settings), so no release was exposed.
+- **Diagnostics (#333, #336).** A keyframe-backoff episode logs what caused it. `MACRDP_VT_REALTIME=0` turns off VideoToolbox's real-time mode, with a benchmark; it stays on by default, since turning it off was faster on an idle Mac but far worse on a busy one.
+
+**Verified before release**
+
+- CI green on Linux and macOS (fmt, clippy, all tests, `cargo deny`, the IronRDP pin guard).
+- Live on the Mac mini, which ran each change as it landed: about 15 two-monitor mstsc connects (Windows 11), with YouTube for sound and the timing measurements above; Windows App for macOS at 2× (Retina) and FreeRDP 3.26, with live resizes, from a MacBook Pro; the controller's plist update on a real install; a 267 MB file paste from mstsc (byte-identical).
+- **No 48-hour soak for this release.** The mini ran these builds for about a day.
+
+**Known issues**
+
+- The black-desktop fix (recreating the surfaces after mstsc restarts its graphics handshake) is unit-tested but hasn't been seen live since the fix; the trigger didn't recur during testing.
+- mstsc with **Smart sizing** on can squeeze a multi-monitor session into one monitor's width; turn Smart sizing off (see the manual).
+- Multi-monitor: the Detach and Blank modes and Windows App for macOS are untested with several monitors.
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+
 ## v0.12.0 — Security fixes, a quicker first connect, HiDPI with multi-monitor
 
 Four security fixes found in a review of macrdp's network-facing code, a quicker first connect after a restart, HiDPI in multi-monitor sessions, an option to put the Dock and menu bar on the remote screen, and the camera back in the DMG.

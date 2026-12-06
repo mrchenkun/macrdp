@@ -34,7 +34,7 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
                           #   the file to start at VD_WIDTH/VD_HEIGHT again.
 --hidpi                   # capture the primary display at backing (Retina) pixels
                           #   instead of logical points (~4x pixels; crisp; best
-                          #   with --enable-h264). Ignored with --width/--height
+                          #   with H.264). Ignored with --width/--height
                           #   or --virtual-display. macOS-only. Also disables live
                           #   client-driven resize (a resized client window is
                           #   silently ignored) — resize needs the client-resolution
@@ -74,7 +74,7 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
                           #   --virtual-display-hidpi, multi-monitor sessions run at 1x
                           #   and one-monitor sessions keep the HiDPI behaviour.
                           #   Each monitor gets its own capture and H.264 surface
-                          #   (needs --enable-h264 for that; otherwise legacy bitmaps).
+                          #   (needs H.264 for that; otherwise legacy bitmaps).
                           #   A layout the client changes mid-session (a monitor's
                           #   resolution, say) is applied in place, 2-6 s after the
                           #   client reports it. Works live on mstsc and Windows App
@@ -82,7 +82,7 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
                           #   MACRDP_MULTI_MONITOR_MAX (config MULTI_MONITOR_MAX,
                           #   1-16) overrides the most monitors a mid-session layout
                           #   may have (default: the session's count, at least 2).
---fps N                   # default 60 with --enable-h264, else 15
+--fps N                   # default 60, or 15 with --no-h264
 --cursor-scale MULT       # pointer size multiplier (default 1.0 = native macOS
                           #   size, hotspot-exact). Bump (e.g. 1.5/2.0) if your
                           #   client upscales the desktop but draws the pointer
@@ -298,7 +298,9 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   keycode events into a secure field and a private
                           #   lock-state check. See the auto-unlock note in
                           #   known-quirks.md. macOS-only.
---enable-h264             # stream H.264 over EGFX (AVC420) instead of legacy bitmaps
+--no-h264                 # legacy bitmaps only; by default the display is H.264 over
+                          #   EGFX (AVC420). Config key: ENABLE_H264=0. (--enable-h264
+                          #   is still accepted and does nothing.)
 --h264-max-unacked-frames N # cap how many shipped frames may be awaiting the
                           #   client's FrameAcknowledge on the TCP path; past it,
                           #   captures drop (10 fps trickle) until the client
@@ -309,18 +311,24 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   re-sends are exempt, so the last change still shows.
                           #   Config: H264_MAX_UNACKED_FRAMES.
 --bitrate N               # H.264 bitrate ceiling in Mbps (default 6; only with
-                          #   --enable-h264). With --adaptive-bitrate it's the
+                          #   H.264). With --adaptive-bitrate it's the
                           #   ceiling the encoder backs off from under congestion;
                           #   otherwise a fixed target. Config key: BITRATE.
---keyframe-interval SECS  # periodic IDR safety net (default 2; only with --enable-h264)
+--keyframe-interval SECS  # periodic IDR safety net (default 2; only with H.264)
 --flush-frames N          # trailing skip-P-frames re-sent after each change to drain
-                          #   mstsc's presentation buffer (default 4; 0 disables; --enable-h264)
---capture-nv12            # EXPERIMENTAL (--enable-h264 only): ScreenCaptureKit delivers
+                          #   mstsc's presentation buffer (default 4; 0 disables; H.264)
+--capture-nv12            # EXPERIMENTAL (H.264 only): ScreenCaptureKit delivers
                           #   full-range BT.709 NV12 (GPU-converted) and VideoToolbox
                           #   encodes those buffers directly — no per-frame CPU colour
                           #   conversion or copy (14.3 → 3.3 ms CPU/frame at 3456x2168).
                           #   Frames sent as legacy bitmaps are converted back to BGRA.
                           #   Config key: CAPTURE_NV12.
+--no-lossless-text        # Do not send text losslessly (default ON, H.264
+                          #   only): each H.264 frame updates only the changed 32-px
+                          #   tiles, and 200 ms after the screen stops changing, the
+                          #   changed tiles with few colors (text, UI) go again as
+                          #   ClearCodec (lossless). Single-monitor sessions; not with
+                          #   --capture-nv12. Config key: LOSSLESS_TEXT=0.
 --enable-aac              # Compress RDPSND audio as AAC-LC (WAVE_FORMAT_AAC_MS)
                           #   instead of raw PCM; ~11x less bandwidth. PCM fallback is
                           #   automatic for clients without AAC decode. Adds ~40-50 ms
@@ -461,7 +469,7 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   turns the second tunnel off.
 --adaptive-bitrate        # Opt-in (default OFF; ADAPTIVE_BITRATE=1 in config.env).
                           #   Congestion-responsive H.264 rate control on BOTH the UDP
-                          #   tunnel AND the TCP path (only with --enable-h264): an
+                          #   tunnel AND the TCP path (only with H.264): an
                           #   AIMD controller reads the STANDING QUEUE DELAY — each
                           #   frame's ship→ack round trip minus the windowed-minimum
                           #   RTT, EWMA-smoothed — plus reliable-tunnel retransmits,
@@ -495,6 +503,12 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   pipe; the controller climbs back within seconds if the
                           #   link has headroom (long-but-fat links still reach full
                           #   quality). Fast/unknown links start at the ceiling.
+                          #   The same threshold marks a fast link for the start-up
+                          #   rule (2026-11-30): until the controller has enough
+                          #   samples for a trend, a fast link backs off only above
+                          #   the 400 ms ceiling, so the start-up keyframe burst
+                          #   isn't read as congestion; slower or unmeasured links
+                          #   keep the level rule (back off above 100 ms).
                           #   Tunables: MACRDP_UDP_ADAPTIVE_{FLOOR_BPS,INCREASE_BPS,
                           #   DECREASE,INTERVAL_MS,RETX_TOLERANCE},
                           #   MACRDP_ADAPTIVE_QUEUE_HIGH_MS (congestion threshold,
@@ -514,7 +528,7 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   retransmit counts, the old behaviour). macOS-only.
 --enable-lossy-audio      # Opt-in (default OFF; ENABLE_LOSSY_AUDIO=1
                           #   in config.env). Implies --enable-udp-multitransport;
-                          #   needs --enable-aac + --enable-h264. Stream RDPSND audio
+                          #   needs --enable-aac + H.264. Stream RDPSND audio
                           #   over a LOSSY UDP/DTLS tunnel instead of TCP — the loss-
                           #   resilient audio path. AAC Wave2 data rides a lossy
                           #   RDPEUDP flow (deliver-on-arrival, no retransmit) and
@@ -708,7 +722,7 @@ exits with the error as before. Override with
 
 Blank recovery + auto-reconnect (env-tunable, **settable through `config.env`**
 — the matching keys are the same names minus the `MACRDP_` prefix, e.g.
-`BLANK_RECOVERY=0`; on by default with `--enable-h264`).
+`BLANK_RECOVERY=0`; on by default with H.264).
 The mstsc reconnect-blank auto-heal now **reactivates the RDP core in place** —
 on a detected blank the server sends a bare Deactivation–Reactivation (Server
 Deactivate All → new Demand Active) that preserves the EGFX channel/surface, and
@@ -723,13 +737,13 @@ MACRDP_BLANK_RECOVERY=1                # 0 disables the detector entirely
 MACRDP_BLANK_RECOVERY_REACTIVATE=1     # 1 = reactivate-in-place (heals mstsc); 0 = fall back to drop
 MACRDP_BLANK_RECOVERY_MAX_RTT_MS=80    # withhold recovery at/above this link RTT (0 = no gate)
 MACRDP_BLANK_RECOVERY_MIN_QOE=24       # all-zero QoE reports for the count path (~3 s of active decode) — never/barely-presented sessions only; an ESTABLISHED session uses ESTABLISHED_MIN_QOE instead
-MACRDP_BLANK_RECOVERY_MIN_RENDER_REPORTS=3  # CONSECUTIVE nonzero decode+render reports that count as "presenting" and disarm the detector (a shorter blip doesn't, and a lapse back to zero re-arms it)
+MACRDP_BLANK_RECOVERY_MIN_RENDER_REPORTS=3  # CONSECUTIVE nonzero decode+render reports that count as "presenting" and disarm the detector (a shorter blip doesn't, and a lapse back to zero re-arms it); for a client whose newest EGFX version is V10.6 or older (mstsc), this many nonzero reports IN TOTAL before any recovery attempt latch the detector off for the connection (Windows 10 mstsc mixes zero reports into healthy ones); other clients need them in a row
 MACRDP_BLANK_RECOVERY_ESTABLISHED_REPORTS=40  # nonzero reports (~5 s) that mark a session ESTABLISHED/healthy; above this a relapse needs the long window below, not the aggressive MIN_QOE
 MACRDP_BLANK_RECOVERY_ESTABLISHED_MIN_QOE=160  # all-zero reports (~20 s at the active cadence) required to recover an ESTABLISHED session — tolerates the brief zero-EDR windows a healthy client produces (a shorter window dropped a working 12-min session)
 MACRDP_BLANK_RECOVERY_ESTABLISHED_MAX_WAIT_MS=30000  # wall-clock companion to the above: an established session is also declared blank once NOTHING nonzero has arrived for this long (with the report floor below) — bounds recovery on a STATIC blank, where QoE trickles at ~0.3/s and the 160-report count alone would take ~9 min
 MACRDP_BLANK_RECOVERY_ESTABLISHED_WALL_REPORTS=16  # consecutive zeros the wall-clock branch needs — proves the client is still decoding, so an IDLE session (no frames, no QoE at all) never trips it
 MACRDP_BLANK_RECOVERY_MAX_WAIT_MS=4000 # wall-clock fast-path: fire after this on a static blank (never-established sessions, and only before the first recovery attempt)
-MACRDP_BLANK_RECOVERY_MIN_WALL_REPORTS=1  # min all-zero reports the fast-path needs (rules out QoE-less clients)
+MACRDP_BLANK_RECOVERY_MIN_WALL_REPORTS=1  # min all-zero reports the fast-path needs (rules out QoE-less clients); for mstsc (EGFX V10.6 or older), a connection that has reported any nonzero time also needs 16 zeros in a row and 6 s (RTT-scaled) since its last nonzero report
 MACRDP_BLANK_RECOVERY_HEAL_CONFIRM_MS=8000  # post-attempt heal-confirmation deadline (0 disables): once a recovery attempt has run, the session must show a SUSTAINED nonzero-EDR run within this long or the next attempt (the fallback drop) fires — on total-silence evidence (Windows App for macOS starved the consecutive-zero paths for 12+ s live, 2026-07-23); the interleaved-phantom case is the zero burst below
 MACRDP_BLANK_RECOVERY_POST_ATTEMPT_ZEROS=3  # after a recovery attempt, escalate (the fallback drop) when this many zero-EDR reports arrive within the window below — a density rule, so a healed session's lone clock-tick zero (~1/min on a static desktop) never drops it; and only while zeros are at least half of the reports since the attempt; not applied once the session is ESTABLISHED (see ESTABLISHED_REPORTS), which uses the slower established-tier checks (1..=32)
 MACRDP_BLANK_RECOVERY_POST_ATTEMPT_WINDOW_MS=10000  # the window for the above (0 disables the zero-burst arm)
@@ -739,6 +753,7 @@ MACRDP_BLANK_RECOVERY_MAX_ATTEMPTS=1   # forced to >=2 when REACTIVATE=1 so the 
 MACRDP_BLANK_RECOVERY_MAX_CONSECUTIVE_DROPS=3  # reconnect-storm guard (0 = uncapped; only the drop fallback counts)
 MACRDP_AUTO_RECONNECT=1                # 0 = don't provision the auto-reconnect cookie (only the drop fallback needs it)
 MACRDP_EGFX_LEGACY_HOLD_MS=3000        # hold legacy bitmap updates on a new connection until EGFX is ready, at most this long (0 = off); Windows 10 mstsc freezes on a legacy picture sent just before EGFX
+MACRDP_VT_REALTIME=1                   # 0 = VideoToolbox real-time mode off: on a quiet Mac a third to half less encode latency (M5, 3024x1898 typing p50 18 -> 12 ms), but up to 4x the latency and 7x the dropped frames with every core busy; measure with `cargo test --bin macrdp vt_realtime_ab -- --ignored --nocapture`
 ```
 
 Testing against the server:

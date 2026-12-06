@@ -85,7 +85,10 @@ and the port, **3390**. Connect to **`<address>:3390`**, for example `192.168.0.
 - **Remote Desktop Connection (mstsc)** on Windows: type `192.168.0.20:3390` as the computer and
   click **Connect**; it asks for the user name and password.
 - **FreeRDP** on Linux or macOS:
-  `sdl-freerdp /v:192.168.0.20:3390 /u:<mac-user> /gfx:AVC420`
+  `sdl-freerdp /v:192.168.0.20:3390 /u:<mac-user> /gfx:AVC420 /sound`
+  Without `/sound` FreeRDP plays no sound. Add `/drive:<name>,<folder>` to bring a folder and
+  `/microphone` for the microphone (on macOS: `/microphone:sys:mac,channel:2`, see
+  [Bringing your devices along](#bringing-your-devices-along)).
 
 **The certificate prompt.** The first time, the client warns that it can't verify the remote
 computer's identity: macrdp uses its own certificate, named after your Mac. Accept it (most
@@ -155,6 +158,11 @@ bitrate, frame rate and network delay.
   - *Detach*: it switches off and your apps move to the remote display;
   - *Blank (lockable)*: it's covered with black, and the Mac can still be locked;
   - *Blank (can't lock)*: an older blanking method; while connected, the Mac **can't be locked**.
+
+  To hide the Mac's screen, choose *Blank (lockable)*: it covers the screen as soon as you connect.
+  *Detach* asks macOS to switch the screen off, which takes about 10 seconds when you connect and
+  again when you leave. Your session shows up as quickly either way, but anything that waits for the
+  connection (moving your windows over, unlocking the Mac) comes about 10 seconds later.
 - **Lock while away (experimental)**: lock the Mac when the last client leaves, and optionally
   unlock it automatically when you reconnect. Needs one of the Detach or Blank modes, and
   "Require password" set to *Immediately* in macOS's Lock Screen settings.
@@ -215,7 +223,8 @@ ceiling in Media, or turn off the client's Retina option.
 
 **Several monitors.** Turn on *Use all of the client's monitors*, and in the client choose
 "Use all my monitors" (mstsc) or multiple displays (Windows App). Still experimental: a
-resolution change takes a few seconds to appear.
+resolution change takes a few seconds to appear. In mstsc, turn **Smart sizing** off (the window's
+system menu): with it on, the session can come up squeezed into one monitor's width.
 
 ## Bringing your devices along
 
@@ -236,7 +245,11 @@ PC's **Edit › Devices & Audio** (names vary a little by platform).
 Notes:
 - **Microphone**: installing the driver needs an administrator password and restarts the Mac's
   sound system briefly. While a session is using it, other user accounts on the same Mac could
-  listen in.
+  listen in. **FreeRDP on macOS** needs `/microphone:sys:mac,channel:2`: its Mac microphone only
+  records in stereo, and with plain `/microphone` it gives up without an error (a FreeRDP bug,
+  [FreeRDP#14489](https://github.com/FreeRDP/FreeRDP/issues/14489), fixed in FreeRDP releases after
+  3.34.1; with such a release plain `/microphone` works). macOS also asks once whether
+  the app that started FreeRDP (e.g. Terminal) may use the microphone.
 - **Webcam**: after **Enable macrdp Camera…**, macOS asks you to allow it: **System Settings ›
   Privacy & Security**, "System software from … was blocked", **Allow**.
 - **Smart card**: macOS only loads the handler when a particular USB device is plugged in, so an
@@ -281,6 +294,10 @@ client.
 Retina option. Heavy work on the Mac itself (a big compile, for instance) also slows the session.
 
 **The sound stopped, or lags behind the picture.** Press **Ctrl+Alt+Shift+R**.
+
+**With several monitors, the whole desktop is squeezed into the middle.** mstsc's **Smart
+sizing** is on and scaled the session into a one-monitor window. Turn Smart sizing off (the
+window's system menu, then save the connection), or for now restore the window and maximize it.
 
 **Some windows are missing.** Press **Ctrl+Alt+G** to bring them onto the remote display.
 
