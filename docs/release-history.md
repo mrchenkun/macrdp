@@ -4,6 +4,96 @@ What each release delivered, newest first. (This is the narrative version —
 see the [GitHub releases](https://github.com/clintcan/macrdp/releases) for
 tags, dates, and downloadable artifacts.)
 
+## v0.17.1 — sound on every connection, and video that recovers after congestion
+
+A fix release for the two known issues listed in the last releases.
+
+- **No sound on some connections (#368).** When a connection resizes the virtual display, the system-audio capture stream could go on delivering only silence (all-zero samples) for the whole session, while the Mac was in fact playing sound; macrdp drops silent audio, so the client heard nothing. It struck on some resizes, not all, which is why it looked like "the first connection after a restart". macrdp now asks Core Audio whether something is playing, and if the capture has delivered only zeros for 1.5 s while it is, it rebuilds the capture stream (with a backoff, at most 5 times until sound arrives). Each connection also logs when its first audible audio arrived (`audio: first audible samples … after_ms=`).
+- **Video stayed blocky for a long time after congestion (#371).** With `--adaptive-bitrate`, the climb back after a congestion episode slows down near the bitrate where the trouble began, so it doesn't run straight back into it. That slow zone had no upper end, so after an episode that began at a low bitrate the whole climb to the ceiling crawled: a 33-hour LAN session spent 69% of its time near the 0.5 Mbit/s floor, with a median of 45 minutes to climb back. The slow zone is now limited to 80–125% of the trouble point.
+- **Dependency update: `p521` 0.14.1 (with `ecdsa` 0.17.1 and `elliptic-curve` 0.14.3) for RUSTSEC-2026-0662.** The advisory covers P-521 ECDSA signing of a prehash of 66 bytes or more, which can leak the private key. macrdp gets `p521` only through `picky` (IronRDP's NLA/CredSSP) and signs nothing with P-521 keys, so it isn't expected to be affected; updated anyway.
+- **Docs:** the TODO list is current again, and the docs name the server's new provisioning profile.
+- Signed with the new Developer ID certificate (valid to January 2028); nothing changes for users.
+
+**Verified before release**
+
+- fmt, clippy (stable and nightly) and all tests, run locally on macOS; CI green on Linux and in the macOS integration test. For #371, GitHub had no macOS runner free for the macOS unit tests (cancelled after waiting), so those ran locally only.
+- Audio: the stale stream captured live on a Mac mini with mstsc (all-zero samples for minutes while Firefox played); with the fix, four restart-and-connect rounds all had sound within half a second. The rebuild itself hasn't been seen firing live yet, since the stale stream didn't recur in those rounds.
+- Bitrate: unit tests and a replay of the logged session's pattern; not yet watched live.
+
+**Known issues**
+
+- On a LAN, the adaptive bitrate can still cut when mstsc is slow to decode (the delay rises without any packet loss); it now recovers within seconds instead of minutes.
+
+## v0.17.0 — a local relay socket
+
+A feature release. A tunnel or reverse proxy running on the Mac can now hand connections to macrdp together with each client's real address, so the login lockout and the audit log count the actual client instead of the Mac itself.
+
+- **Local relay socket (`--relay-socket`, config `RELAY_SOCKET=1`, off by default) (#364).** A private socket, `~/Library/Application Support/macrdp/relay.sock` (mode 0600, only your account can connect), through which a relay on the same Mac forwards connections. Each must start with a PROXY protocol v2 header naming the client; macrdp then treats that address as the connection's, for the login lockout, the rate limit and the audit log. TLS and NLA still run end to end with the client. The header is trusted only on this socket: the TCP listener never reads one, so nobody on the network can claim an address. With the option off, macrdp listens exactly as before.
+- **A cap on refused sign-ins through the relay (#366).** The lockout counts per address, and through the relay the address is what the relay says, so a relay passing on dishonest addresses could spread password guesses over invented ones. Refused relayed sign-ins are therefore also counted across all addresses: after 20 within an hour (`RELAY_MAX_FAILURES`, `RELAY_FAILURE_WINDOW_SECS`; 0 turns it off), new relayed connections are closed until the oldest refusal is an hour old. Direct connections and open sessions are unaffected; honest relayed clients wait too while it holds.
+- **A switch in the controller (#365):** Settings → Advanced → "Accept connections from a local relay", with a paragraph in the user manual, and a new page, [docs/relay-socket.md](relay-socket.md), on setting a relay up, with a tested HAProxy configuration. The statistics endpoint's caption is corrected too (it still described a loopback port; it has been a private socket since v0.16.0).
+- **IronRDP updated** to a fork commit that makes its TCP connection source public, so with the relay socket on, TCP connections are still accepted by IronRDP's own code, with the same behaviour as before.
+
+**Verified before release**
+
+- fmt, clippy (stable and nightly) and all tests; CI green on Linux and macOS.
+- On a Mac mini with a build of this code: a session relayed through the socket was attributed to the client's real address in the audit log (and a direct connection on the TCP port was unchanged, UDP audio included); with the cap lowered to 2, two wrong-password sign-ins through a relay closed the cap, the third relayed connection never reached the server, and a direct connection was still accepted.
+
+**Known issues**
+
+- The first connection after macrdp starts sometimes gets its sound late, choppy or not at all, because the UDP audio path takes long to come up (or doesn't); later connections are fine. Seen back to v0.12; being investigated.
+- After a burst of congestion the adaptive bitrate can stay low for a while, so video looks blocky; on an all-wired setup, turning adaptive bitrate off and setting a fixed bitrate avoids it.
+
+## v0.16.1 — one display identity, and two Mac clean-ups
+
+A small release. It stops macrdp from adding a new display to macOS on every start, and documents two problems that made sessions on a Mac mini choppy.
+
+- **One virtual display identity across starts (#361).** Each start used to register a display macOS had never seen (its serial was the process id), and macOS keeps a colour profile, a stored mode and an arrangement for every display it has seen: a Mac mini had 164 macrdp profiles, a MacBook 247. macrdp now reuses one identity per user account, falling back to a per-process one only when another macrdp of the same user already holds it. To clear the profiles that piled up: `sudo rm /Library/ColorSync/Profiles/Displays/macrdp-*.icc`.
+- **A monitor switched off but left plugged in can make sessions choppy over days (#362).** macOS kept retrying the monitor's copy protection (HDCP), which started a ColorSync loop that slowly loaded the Mac. Keep the monitor on, or unplug it; the [gotcha](macos-gotchas.md) says how to spot and clear it.
+- **Two mstsc quirks documented (#360).** A protocol error 0xd06 when Windows switches the display mstsc runs on (most likely; not reproduced on demand), and no resizing after mstsc was closed while windowed (set the Display slider back to Full Screen).
+- **Dependency update: `serde_json` 1.0.157 (#359)** for RUSTSEC-2026-0649 and RUSTSEC-2026-0650. macrdp parses no JSON itself (serde_json comes in through IronRDP's client-side code, `picky` and log output), so no release was exposed.
+
+**Verified before release**
+
+- fmt, clippy (stable and nightly) and all tests; CI green on Linux and macOS.
+- On a Mac mini with a build of this code: the first start added one display profile, three restarts added none, and ColorSync's display registry stayed the same size; connecting with mstsc, reconnecting and resizing worked.
+- On a MacBook with real virtual displays: the stable identity is reused, a second display while it is held falls back to the process id, and the stable one is free again afterwards.
+
+**Known issues**
+
+- The first connection after macrdp starts sometimes gets its sound late, choppy or not at all, because the UDP audio path takes long to come up (or doesn't); later connections are fine. Seen back to v0.12; being investigated.
+- After a burst of congestion the adaptive bitrate can stay low for a while, so video looks blocky; on an all-wired setup, turning adaptive bitrate off and setting a fixed bitrate avoids it.
+
+## v0.16.0 — security release
+
+A security release. It fixes the issues in two advisories, [GHSA-hj29-c88f-pgxc](https://github.com/clintcan/macrdp/security/advisories/GHSA-hj29-c88f-pgxc) (network) and [GHSA-cq74-q9j5-33c7](https://github.com/clintcan/macrdp/security/advisories/GHSA-cq74-q9j5-33c7) (other accounts on the same Mac), found in an internal security review. Please upgrade, especially if you turned on UDP multitransport or your Mac has more than one user account. **Smart-card users: reinstall the smart-card handler after upgrading** (the menu-bar controller offers it).
+
+- **UDP multitransport (off by default).** A peer now counts as connected only once it acknowledges the server's random sequence number, so a forged source address gets nothing back but one small reply, and the server's buffering is bounded. Before, a sender could make macrdp flood a third party, or grow its memory without limit.
+- **Login lockout.** The lockout now counts refused logons, including attempts made while another session is live, and only a successful logon resets it; how a connection ends no longer touches it. IPv6 is counted per /64. An address may have at most 3 connections waiting for a login verdict at once (`GUARD_MAX_PENDING`). **Loopback is exempt only when macrdp is bound to loopback** (`GUARD_EXEMPT_LOOPBACK` overrides). A client that drops in the middle of the login exchange counts as one refusal, which the next successful logon clears.
+- **Local channels closed to other accounts.** A redirected drive's NFS server now serves only macrdp's own mount (a random per-mount key in every file handle, a secret export path, one mount answer). The smart-card bridge and the stats endpoint are Unix sockets in your Library folder with a check of the connecting user; the app-switcher HUD and the screen shield talk over a private socket pair with no port. The "macrdp Microphone" device accepts audio only from the logged-in user. Ports 40242–40245 are gone, with `MACRDP_SCARD_PORT`, `MACRDP_HUD_PORT`, `MACRDP_SHIELD_PORT`, `MACRDP_STATS_PORT` and `STATS_PORT`.
+- **Input from a connected client is bounded.** Drive labels can't name a parent or hidden folder, and two drives with the same name get separate mountpoints; a pasted file larger than the free disk space is refused; channel messages are capped (256 MiB static, 64 MiB dynamic); directory listings stop at 100,000 entries.
+- **Helpers and settings.** Release builds use only the helpers inside the app (the `MACRDP_*_HELPER` overrides work in debug builds only), and system tools run from `/usr/bin`. The controller keeps every `config.env` value on its own line and checks an app's bundle ID before adding it.
+- **Pasted files are marked as downloaded,** as AirDrop and browsers do, so Gatekeeper checks a pasted app or script before it runs. Documents open as usual.
+- **Smart-card handler and microphone driver updates.** The controller detects an outdated smart-card handler (it can't reach the new bridge) and offers the update at launch and in Settings, and offers the updated microphone driver as before.
+- **IronRDP updated** to fork commits with the UDP listener changes, the client's address reported with the login result, and the bounded drive listing.
+- **Docs:** the security model is stated plainly (any process running as your own user can read the login password macrdp keeps in the Keychain), and the roadmap has a "Road to 1.0" section.
+
+**Verified before release**
+
+- fmt, clippy (stable and nightly) and all tests; each security fix has a test that fails when the fix is removed.
+- Attack checks against the fixed code: UDP amplification from 57–220× down to one 20-byte reply, and memory flat (6.6 → 6.8 MB) under a 200,000-datagram flood, spoofed and handshake-completing, in and out of order.
+- Live with Windows 11 mstsc on a MacBook: UDP multitransport (reliable and lossy tunnels, H.264 over UDP, AAC); the lockout with wrong passwords against v0.15.0 as a control, including takeover attempts while a session was live; a redirected drive's read/write/rename/delete and mount attacks refused (with and without the export path); a 574 MB file pasted both ways byte-exact; the screen shield and the app switcher; the smart-card bridge read a TPM virtual smart card as the user and as root and refused another account; the microphone refused another account's feed.
+- On the Mac mini (2026-12-06/07, about 19 h of daily use with Windows 11 mstsc over the LAN, UDP on with AAC on the lossy tunnel, multi-monitor, YouTube): no errors from the changes. Frame delivery measured the same as v0.15.0 with the same video pinned (47.8 vs 44.8 fps sent). The issues it surfaced also occur on earlier releases and are listed below.
+
+**Known issues**
+
+- mstsc can end the session with a protocol error (0xd06) most likely when Windows switches the display mstsc runs on, for example when you return to a Windows PC you had been using remotely from another computer: mstsc's graphics decoder fails (Event Viewer: `GfxEventDecodingW2S1PduFailed`, 0x80070057). Reconnect. A client limitation, also seen on v0.11.2 (see known-quirks.md).
+- After a burst of congestion (a resize, say) the adaptive bitrate can stay low for a while, so video looks blocky; on an all-wired setup, turning adaptive bitrate off and setting a fixed bitrate avoids it.
+- Sound can crackle for the first minute of an mstsc session, before audio moves to the UDP tunnel.
+- Copying anything on the client while a large file is being pasted onto the Mac aborts the paste; copying files over 2 GB through the clipboard fails at 2 GB (a Windows limit; use drive redirection).
+- With fast user switching, if a different user is at the Mac's console, smart cards and the redirected microphone don't work.
+- mstsc with **Smart sizing** on can squeeze a multi-monitor session into one monitor's width; turn Smart sizing off (see the manual).
+- A cursor hidden with macOS's hidden flag (Firefox's full-screen video) still shows on the client.
+
 ## v0.15.0 — H.264 by default
 
 New installs and command-line users now get H.264 video, which needs far less bandwidth than bitmaps once the screen moves and enables lossless text, adaptive bitrate and blank recovery. Keys released in another window no longer stay down, and macrdp now builds on current upstream IronRDP.

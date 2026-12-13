@@ -146,14 +146,50 @@ pub struct DisplayIdentity {
 }
 
 impl DisplayIdentity {
-    /// The identity this process gives its virtual display (the serial is the pid).
+    /// The identity this process gives its virtual display (see [`display_serial`]).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn ours() -> Self {
         Self {
             vendor: VENDOR_ID,
-            serial: std::process::id(),
+            serial: display_serial(),
         }
     }
+}
+
+/// The serial of this process's main virtual display, once it exists (0 before).
+static DISPLAY_SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The serial a user's macrdp gives its main virtual display: the same on every
+/// start, so macOS recognises the display it already knows. It used to be the pid,
+/// and macOS keeps what it learns about each display for good (a ColorSync profile
+/// in `/Library/ColorSync/Profiles/Displays`, its stored mode and arrangement), so
+/// every start added a display macOS had never seen: a Mac mini had 164 macrdp
+/// profiles. The user id keeps two accounts' servers (fast user switching) apart.
+/// Bit 20 keeps it above every macOS pid (at most 99 999), the per-process fallback,
+/// and below 2^24, so [`crate::multi_monitor::extra_serial`] can put an index in the
+/// top byte.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn stable_serial(uid: u32) -> u32 {
+    0x0010_0000 | (uid & 0x000F_FFFF)
+}
+
+/// The main virtual display's serial: the one it was created with, else (before it
+/// exists) the stable one this process will try first.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn display_serial() -> u32 {
+    match DISPLAY_SERIAL.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => stable_serial(unsafe { libc::getuid() }),
+        serial => serial,
+    }
+}
+
+/// The serials to create the main virtual display with, in order: the stable one,
+/// then the pid, for when another macrdp of this user already holds the stable
+/// identity (macOS rejects a second display with the same vendor, product and
+/// serial).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn serial_candidates(uid: u32, pid: u32) -> [u32; 2] {
+    [stable_serial(uid), pid]
 }
 
 /// One online display, as the virtual display lookup sees it.
@@ -747,8 +783,8 @@ mod macos {
         handle: Option<private_api::Handle>,
         display_id: u32,
         refresh_hz: u32,
-        /// The descriptor serial: the pid for the main display, unique per
-        /// display in a multi-monitor session. Identifies the display after
+        /// The descriptor serial: the stable per-user one (or the pid) for the
+        /// main display, unique per display in a multi-monitor session. Identifies the display after
         /// WindowServer re-registers it (`refresh_id`).
         serial: u32,
         /// The descriptor product id, when not the default for the mode
@@ -847,6 +883,28 @@ mod macos {
         None
     }
 
+    /// After a HiDPI request for `mode` points landed on the 1:1 duplicate
+    /// (`bounds` = twice the points, at one pixel per point), the HiDPI
+    /// request whose 1:1 duplicate is the session size itself: half the
+    /// points, rounded up.
+    ///
+    /// A small client (an iPhone asks for 952x509 at 1x) lands there because
+    /// macOS won't scale such a small framebuffer. The duplicate it picks has
+    /// twice the session's points, shrunk by half for the client, which blurs
+    /// text; the 2x mode of those doubled points (tried first) still shrank
+    /// 4x and drew the desktop at half size. Half the points lands on a 1:1
+    /// mode at the session size, captured with no scaling: one desktop pixel
+    /// per client pixel, at the 1x size the client asked for.
+    pub(super) fn session_size_one_to_one_mode(
+        hidpi: bool,
+        mode: (u32, u32),
+        bounds: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let doubled = (mode.0.checked_mul(2)?, mode.1.checked_mul(2)?);
+        let half = (mode.0.div_ceil(2), mode.1.div_ceil(2));
+        (hidpi && bounds == doubled && half.0 > 0 && half.1 > 0).then_some(half)
+    }
+
     impl VirtualDisplay {
         /// Allocate a headless display for a `width × height`-pixel session
         /// at `refresh_hz` Hz. Refresh rate is mostly cosmetic — the RDP
@@ -871,15 +929,24 @@ mod macos {
             hidpi: bool,
             ui_scale: u32,
         ) -> Result<Self> {
-            Self::new_with_identity(
-                width,
-                height,
-                refresh_hz,
-                hidpi,
-                ui_scale,
-                std::process::id(),
-                None,
-            )
+            let [stable, pid] =
+                super::serial_candidates(unsafe { libc::getuid() }, std::process::id());
+            let vd = match Self::new_with_identity(
+                width, height, refresh_hz, hidpi, ui_scale, stable, None,
+            ) {
+                Ok(vd) => vd,
+                Err(error) => {
+                    tracing::info!(
+                        %error,
+                        serial = stable,
+                        "virtual display: the stable identity was refused (another macrdp of this \
+                         user may hold it); using a per-process one"
+                    );
+                    Self::new_with_identity(width, height, refresh_hz, hidpi, ui_scale, pid, None)?
+                }
+            };
+            super::DISPLAY_SERIAL.store(vd.serial, std::sync::atomic::Ordering::Relaxed);
+            Ok(vd)
         }
 
         /// [`new`](Self::new) with the descriptor serial and, optionally,
@@ -940,8 +1007,55 @@ mod macos {
                 ui_scale,
                 mode_px: (width, height),
             };
-            vd.record_scale(mode_w);
+            let (mode_w, quiet) = vd.fit_small_one_to_one(mode_w, mode_h);
+            vd.record_scale(mode_w, quiet);
             Ok(vd)
+        }
+
+        /// If macOS just put a HiDPI request for `mode_w x mode_h` points on
+        /// the 1:1 duplicate, ask for half the points so the duplicate macOS
+        /// picks is the session size (see [`session_size_one_to_one_mode`]).
+        /// Returns the point width to hand `record_scale`, and whether the
+        /// display is now deliberately 1:1. When that doesn't land, the
+        /// original request is re-applied, which lands on the doubled 1:1
+        /// duplicate as before.
+        fn fit_small_one_to_one(&mut self, mode_w: u32, mode_h: u32) -> (u32, bool) {
+            let bounds = (self.size_pts.0 as u32, self.size_pts.1 as u32);
+            let Some((half_w, half_h)) =
+                session_size_one_to_one_mode(self.hidpi, (mode_w, mode_h), bounds)
+            else {
+                return (mode_w, false);
+            };
+            match self.apply_and_wait(half_w, half_h) {
+                Ok(Landed::OneToOne) => {
+                    tracing::info!(
+                        requested_points = ?(mode_w, mode_h),
+                        points = ?self.size_pts,
+                        "--virtual-display-hidpi: macOS wouldn't scale this small size; running \
+                         the display 1:1 at the session size instead, so it's captured without \
+                         scaling"
+                    );
+                    return (self.size_pts.0 as u32, true);
+                }
+                Ok(landed) => tracing::info!(
+                    points = ?(half_w, half_h),
+                    ?landed,
+                    "virtual display: the session-size 1:1 mode didn't take"
+                ),
+                Err(e) => tracing::info!(
+                    points = ?(half_w, half_h),
+                    error = %format!("{e:#}"),
+                    "virtual display: the session-size 1:1 mode didn't take"
+                ),
+            }
+            if let Err(e) = self.apply_and_wait(mode_w, mode_h) {
+                tracing::warn!(
+                    points = ?(mode_w, mode_h),
+                    error = %format!("{e:#}"),
+                    "virtual display: re-applying the mode after the 1:1 attempt failed"
+                );
+            }
+            (mode_w, false)
         }
 
         /// Pixel width of the display's current mode, from
@@ -959,7 +1073,9 @@ mod macos {
         /// still choose the 1:1 duplicate (twice the point size) when the
         /// panel density is out of range; the capture path has to know, so
         /// the shared registry follows what was chosen, not what was asked.
-        fn record_scale(&mut self, mode_w: u32) {
+        /// `one_to_one_by_choice`: the display was put on 1:1 deliberately
+        /// (`fit_small_one_to_one`), so the fallback warning doesn't apply.
+        fn record_scale(&mut self, mode_w: u32, one_to_one_by_choice: bool) {
             let points_w = self.size_pts.0 as u32;
             let scaled = self.hidpi
                 && points_w == mode_w
@@ -974,7 +1090,7 @@ mod macos {
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
             );
-            if self.hidpi {
+            if self.hidpi && !one_to_one_by_choice {
                 tracing::warn!(
                     requested_points = ?(mode_w, self.size_pts.1),
                     bounds = ?self.size_pts,
@@ -986,6 +1102,12 @@ mod macos {
         }
 
         /// Framebuffer size in pixels the display was last set to.
+        /// The descriptor serial the display was created with.
+        #[cfg(test)]
+        pub fn serial(&self) -> u32 {
+            self.serial
+        }
+
         pub fn mode_px(&self) -> (u32, u32) {
             self.mode_px
         }
@@ -1035,7 +1157,7 @@ mod macos {
                 }
                 // Record which scale the display has now under its new id, and
                 // let the next sync re-apply the session's mode.
-                self.record_scale(self.size_pts.0 as u32);
+                self.record_scale(self.size_pts.0 as u32, false);
                 self.mode_px = (0, 0);
             }
             Some(id)
@@ -1163,9 +1285,10 @@ mod macos {
                     "virtual display didn't take the mode for {mode_w}x{mode_h} points"
                 ));
             }
+            let (mode_w, quiet) = self.fit_small_one_to_one(mode_w, mode_h);
             self.mode_px = (width, height);
             self.ui_scale = ui_scale;
-            self.record_scale(mode_w);
+            self.record_scale(mode_w, quiet);
             Ok(())
         }
 
@@ -2983,6 +3106,47 @@ mod tests {
         assert_eq!(state(&vd), ((1440.0, 900.0), true), "1x client at 1440x900");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_small_size_left_at_one_to_one_asks_for_half_the_points() {
+        use macos::session_size_one_to_one_mode as fit;
+        // The iPhone: 952x510 at 1x landed on 1904x1020 points at 1:1; half
+        // the points lands on the 1:1 duplicate at 952x510.
+        assert_eq!(fit(true, (952, 510), (1904, 1020)), Some((476, 255)));
+        // An odd size rounds up, so the display covers the session.
+        assert_eq!(fit(true, (952, 509), (1904, 1018)), Some((476, 255)));
+        // Landed where asked (scaled, or the half-size variant): nothing to do.
+        assert_eq!(fit(true, (952, 509), (952, 509)), None);
+        assert_eq!(fit(true, (952, 510), (476, 255)), None);
+        // Not a HiDPI display: 1:1 is what it was asked for.
+        assert_eq!(fit(false, (952, 509), (1904, 1018)), None);
+    }
+
+    /// The iPhone's 1x 952x510 session: macOS won't scale 952 points, so the
+    /// display runs 1:1 at 952x510 points instead of the blurry 1:1 duplicate
+    /// at twice that. Creates a display, so run it only on a Mac nobody is
+    /// connected to:
+    /// `cargo test --release small_one_x_client_live -- --ignored --nocapture`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "creates a real virtual display"]
+    fn small_one_x_client_live() {
+        let mut vd = VirtualDisplay::new(3456, 2168, 60, true, 2).unwrap();
+        let id = vd.display_id();
+        vd.resize(952, 510, 1).unwrap();
+        eprintln!(
+            "952x510 at 1x: points={:?} hidpi={}",
+            vd.size_pts(),
+            is_hidpi_virtual_display(id)
+        );
+        assert_eq!(vd.size_pts(), (952.0, 510.0), "1:1 at the session size");
+        assert!(!is_hidpi_virtual_display(id));
+        // Back to the Mac's own Retina session.
+        vd.resize(3456, 2168, 2).unwrap();
+        assert_eq!(vd.size_pts(), (1728.0, 1084.0));
+        assert!(is_hidpi_virtual_display(id));
+    }
+
     /// clintcan's case from the mini: a display created at 960x540 points
     /// (1920x1080 pixels) re-moded for a 1x client at 1920x1080. Checks the
     /// real backing size, which `CGDisplayBounds` can't show. Creates a
@@ -3159,6 +3323,49 @@ mod tests {
 
     fn pick(cached: u32, live: u32, online: &[OnlineDisplay]) -> Option<u32> {
         pick_display_id(cached, live, online, OURS, SESSION)
+    }
+
+    /// Live: the stable identity is reused across starts, and a second display
+    /// while the first holds it falls back to the pid. Creates real displays.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "creates real virtual displays"]
+    fn stable_identity_is_reused_and_falls_back_live() {
+        let pid = std::process::id();
+        let stable = stable_serial(unsafe { libc::getuid() });
+        let first = VirtualDisplay::new(1280, 720, 60, false, 1).expect("first display");
+        assert_eq!(
+            first.serial(),
+            stable,
+            "the first display takes the stable identity"
+        );
+        let second = VirtualDisplay::new(1280, 720, 60, false, 1).expect("second display");
+        assert_eq!(
+            second.serial(),
+            pid,
+            "a second display while the first lives falls back to the pid"
+        );
+        drop(second);
+        drop(first);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let again = VirtualDisplay::new(1280, 720, 60, false, 1).expect("display after a restart");
+        assert_eq!(again.serial(), stable, "the stable identity is free again");
+    }
+
+    #[test]
+    fn the_stable_serial_is_per_user_and_never_a_pid() {
+        assert_eq!(stable_serial(501), stable_serial(501));
+        assert_ne!(stable_serial(501), stable_serial(502));
+        // Above every macOS pid (at most 99 999), so the pid fallback never
+        // collides with another user's stable identity.
+        assert!(stable_serial(0) > 99_999);
+        // Below 2^24: extra displays put their index in the top byte.
+        assert!(stable_serial(u32::MAX) < 1 << 24);
+    }
+
+    #[test]
+    fn the_stable_serial_is_tried_before_the_pid() {
+        assert_eq!(serial_candidates(501, 4242), [stable_serial(501), 4242]);
     }
 
     #[test]

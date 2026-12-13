@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import OpenDirectory
 import UniformTypeIdentifiers
 
@@ -42,6 +43,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var plistURL: URL { home.appendingPathComponent("Library/LaunchAgents/\(label).plist") }
 
     var timer: Timer?
+    private var appearanceObservation: NSKeyValueObservation?
 
     /// The tabbed Settings window (SettingsWindow.swift); nil while closed.
     var settingsWindowController: SettingsWindowController?
@@ -58,6 +60,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         rebuildMenu()
         refreshGlyph()
+        if Bundle.main.url(forResource: "macrdp-icon", withExtension: "png") != nil {
+            appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.initial, .new]) { app, _ in
+                let dark = app.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                app.applicationIconImage = AdaptiveAppIcon.image(for: Bundle.main.bundleURL, dark: dark)
+            }
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             self?.refreshGlyph()
         }
@@ -71,6 +79,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // After the status item is up, so the welcome's "Show Menu" can open it.
         DispatchQueue.main.async { [weak self] in
             self?.showFirstLaunchWelcomeIfNeeded()
+            self?.offerSmartcardHandlerUpdateIfNeeded()
         }
     }
 
@@ -584,6 +593,49 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: - Smart-card handler version
+
+    static let ifdInstalledPath = "/usr/local/libexec/SmartCardServices/drivers/ifd-macrdp.bundle"
+
+    enum SmartcardHandlerStatus { case notInstalled, installed, updateRequired }
+
+    /// How a handler bundle reaches macrdp (its MacrdpBridgeProtocol key; a
+    /// bundle without it predates the key and is 1), or nil if it isn't there.
+    private func ifdBridgeProtocol(at path: String) -> Int? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let plist = URL(fileURLWithPath: path).appendingPathComponent("Contents/Info.plist")
+        return (NSDictionary(contentsOf: plist)?["MacrdpBridgeProtocol"] as? Int) ?? 1
+    }
+
+    /// Whether the handler is installed, and whether it speaks an older bridge
+    /// protocol than the one macrdp.app bundles. An outdated handler can't reach
+    /// macrdp at all, so smart cards silently stop working until it's updated.
+    func smartcardHandlerStatus() -> SmartcardHandlerStatus {
+        guard let installed = ifdBridgeProtocol(at: Self.ifdInstalledPath) else { return .notInstalled }
+        let bundled = locateServerApp()
+            .flatMap { ifdBridgeProtocol(at: $0.appendingPathComponent("Contents/Resources/ifd-macrdp.bundle").path) }
+        if let bundled, bundled > installed { return .updateRequired }
+        return .installed
+    }
+
+    /// At launch: if smart-card redirection is on but the installed handler is
+    /// too old to reach this macrdp, say so once and offer to update it.
+    func offerSmartcardHandlerUpdateIfNeeded() {
+        guard readConfig()["ENABLE_SMARTCARD_REDIRECTION"] == "1",
+              smartcardHandlerStatus() == .updateRequired else { return }
+        let a = NSAlert()
+        a.messageText = "Update the smart-card handler"
+        a.informativeText = "This version of macrdp talks to the smart-card handler in a new, "
+            + "more private way. The installed handler is older, so redirected smart cards won't "
+            + "work until it's updated (one admin prompt)."
+        a.addButton(withTitle: "Update…")
+        a.addButton(withTitle: "Later")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn {
+            installSmartcardHandler()
+        }
+    }
+
     // MARK: - macrdp Microphone (Core Audio driver)
 
     static let micDriverInstalledPath = "/Library/Audio/Plug-Ins/HAL/macrdp-mic.driver"
@@ -620,6 +672,55 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         info: "Turn on Microphone redirection and apply, then have the client redirect "
                             + "its mic (mstsc: Local Resources → Remote audio → Settings → Record from "
                             + "this computer; FreeRDP: /microphone).")
+    }
+
+    /// The driver's plug-in object in Core Audio, or nil when it isn't loaded.
+    private func micPlugInObject() -> AudioObjectID? {
+        var bundleID = "com.clintcan.macrdp.mic" as CFString
+        var plugIn = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslateBundleIDToPlugIn,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let status = withUnsafeMutablePointer(to: &bundleID) { qualifier in
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                                       UInt32(MemoryLayout<CFString>.size), qualifier, &size, &plugIn)
+        }
+        return status == noErr && plugIn != kAudioObjectUnknown ? plugIn : nil
+    }
+
+    /// The driver's "show only during a session" setting (#374), selector 'mrOS'.
+    private static var micSessionOnlyAddress = AudioObjectPropertyAddress(
+        mSelector: 0x6D72_4F53, // 'mrOS'
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+
+    /// Whether "macrdp Microphone" is listed only during a session. The driver
+    /// keeps this setting itself, so it applies at once. nil when the driver isn't
+    /// loaded or predates the setting.
+    func micSessionOnly() -> Bool? {
+        guard let plugIn = micPlugInObject(),
+              AudioObjectHasProperty(plugIn, &Self.micSessionOnlyAddress) else { return nil }
+        var value: Unmanaged<CFPropertyList>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFPropertyList>?>.size)
+        guard AudioObjectGetPropertyData(plugIn, &Self.micSessionOnlyAddress, 0, nil, &size, &value) == noErr,
+              let on = value?.takeRetainedValue() as? Bool else { return nil }
+        return on
+    }
+
+    /// Change the setting; returns false if the driver refused it.
+    @discardableResult
+    func setMicSessionOnly(_ on: Bool) -> Bool {
+        guard let plugIn = micPlugInObject() else { return false }
+        // Core Audio takes a pointer to the variable holding the reference.
+        let value: CFPropertyList = on as CFBoolean
+        let status = withUnsafePointer(to: value) { pointer in
+            AudioObjectSetPropertyData(plugIn, &Self.micSessionOnlyAddress, 0, nil,
+                                       UInt32(MemoryLayout<CFPropertyList>.size), pointer)
+        }
+        if status != noErr {
+            NSLog("macrdp: the microphone driver refused the session-only setting (\(status))")
+        }
+        return status == noErr
     }
 
     /// Remove the driver — one admin prompt; Core Audio restarts.
@@ -742,6 +843,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func writeConfig(key: String, value: String) {
+        let value = configSafeValue(value)
         ensureConfigExists()
         guard let text = try? String(contentsOf: configURL, encoding: .utf8) else { return }
         var lines = text.components(separatedBy: "\n")
@@ -802,6 +904,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             p.environment = merged
         }
         let pipe = Pipe()
+        // No caller feeds a child input; never let one wait on ours.
+        p.standardInput = FileHandle.nullDevice
         p.standardOutput = pipe
         p.standardError = pipe
         do { try p.run() } catch { return (-1, "") }
