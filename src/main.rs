@@ -22,6 +22,8 @@ mod capture;
 mod capture_multi;
 mod clipboard;
 mod clipboard_rich;
+mod command;
+mod config_bool;
 mod conn_hooks;
 #[cfg(test)]
 mod conn_test;
@@ -45,6 +47,8 @@ mod main_display;
 mod monitor_layout;
 mod multi_monitor;
 mod multitransport;
+#[cfg(any(target_os = "macos", test))]
+mod permissions;
 mod proxy_v2;
 mod rdpdr;
 mod reaper;
@@ -56,6 +60,8 @@ mod runloop_thread;
 mod shield;
 mod stats;
 mod switcher_hud;
+#[cfg(any(target_os = "macos", test))]
+mod ui_language;
 mod usb_redirect;
 mod version;
 mod videotoolbox;
@@ -106,7 +112,7 @@ use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
 use crate::capture::{primary_display_size, CaptureDisplay};
-use crate::input::{ensure_accessibility_access, MacInputHandler};
+use crate::input::MacInputHandler;
 
 const FALLBACK_WIDTH: u16 = 1280;
 const FALLBACK_HEIGHT: u16 = 720;
@@ -185,29 +191,16 @@ fn primary_screen_geometry() -> ((f64, f64), (f64, f64)) {
     ((0.0, 0.0), (0.0, 0.0))
 }
 
-#[cfg(target_os = "macos")]
-fn ensure_screen_recording_access() {
-    use core_graphics::access::ScreenCaptureAccess;
-    let tcc = ScreenCaptureAccess;
-    if tcc.preflight() {
-        info!("Screen Recording permission already granted");
-        return;
-    }
-    warn!(
-        "Screen Recording permission NOT granted. macrdp will appear in \
-         System Settings → Privacy & Security → Screen Recording. Enable it, \
-         then RESTART macrdp (TCC grants only take effect on next launch)."
-    );
-    // request() registers the binary with TCC and opens the prompt; the
-    // returned bool reflects current state, which is still false on first run.
-    let _ = tcc.request();
-}
-
 #[derive(Parser, Debug)]
 #[command(
     name = "macrdp",
     about = "Native RDP server for macOS",
-    version = version::version()
+    version = version::version(),
+    // A flag given twice takes the last value instead of failing. The config
+    // loader always passes --bind (and --width/--height with a virtual
+    // display), so the same flag in EXTRA_FLAGS used to stop the server from
+    // starting, and launchd restarted it in a loop.
+    args_override_self = true
 )]
 struct Args {
     /// Address to bind. Defaults to loopback only — pass `0.0.0.0:3390`
@@ -927,8 +920,9 @@ struct Args {
     /// Show a visual app-switcher overlay (icon row) on the remote during Cmd+Tab
     /// / Option+Tab, like macOS's native switcher. Off by default. macrdp spawns a
     /// small helper process that draws a real on-screen panel; ScreenCaptureKit
-    /// captures it, so the client sees it. The switch behaves identically with or
-    /// without this — it only adds the HUD. macOS-only.
+    /// captures it, so the client sees it. With it, a Tab press only moves the
+    /// highlight and the app switches once, on release (like native Cmd+Tab);
+    /// without it, every press switches to the app it lands on. macOS-only.
     #[arg(long = "app-switcher-hud")]
     app_switcher_hud: bool,
 
@@ -1192,7 +1186,9 @@ const MAX_PASSWORD_FILE_BYTES: usize = 4096;
 /// user that runs macrdp and must give no access to group or others (mode
 /// 0600 or 0400), as ssh requires for private keys, and on macOS must have no
 /// access control list; otherwise it is refused.
-/// One trailing `\n` (or `\r\n`) is stripped; an empty password is an error.
+/// Trailing line endings (`\n`, `\r\n`, `\r`, any number) and a UTF-8
+/// byte-order mark at the start are stripped, as editors add them; an empty
+/// password is an error.
 /// The bytes are read into one buffer of a fixed size that is never
 /// reallocated, so no unzeroized copy of the password is left on the heap.
 fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
@@ -1261,11 +1257,12 @@ fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
             ));
         }
     };
-    if s.ends_with('\n') {
+    while s.ends_with(['\n', '\r']) {
         s.pop();
-        if s.ends_with('\r') {
-            s.pop();
-        }
+    }
+    if s.starts_with('\u{feff}') {
+        // In place: no copy of the password is made.
+        s.remove(0);
     }
     if s.is_empty() {
         return Err(anyhow!("password file {} is empty", path.display()));
@@ -1940,12 +1937,15 @@ fn alert_auto_unlock_gave_up() {
         .arg("/System/Library/Sounds/Basso.aiff")
         .status();
     let _ = std::process::Command::new("/usr/bin/osascript")
+        // Keep localized text out of the AppleScript source.
         .args([
             "-e",
-            "display notification \"auto-unlock stopped after repeated failures — the \
-             screen may need to be unlocked manually\" with title \"macrdp\" sound name \
-             \"Basso\"",
+            r#"on run argv
+display notification (item 1 of argv) with title "macrdp" sound name "Basso"
+end run"#,
+            "--",
         ])
+        .arg(ui_language::unlock_alert())
         .status();
 }
 #[cfg(not(target_os = "macos"))]
@@ -2360,6 +2360,7 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
         const REACTIVATION_POLL: Duration = Duration::from_millis(75);
         let mut was_zero = true;
         let mut installed_at: Option<Instant> = None;
+        let mut overlay_work = None;
         loop {
             tracker.notify.notified().await;
             let count = tracker.count.load(Ordering::SeqCst);
@@ -2367,6 +2368,7 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
             info!(label, was_zero, now_zero, count, "overlay watcher woke");
             match (was_zero, now_zero) {
                 (true, false) => {
+                    let lease = Arc::new(tracker.overlay_work.clone().read_owned().await);
                     tokio::time::sleep(CONNECT_DEBOUNCE).await;
                     if tracker.count.load(Ordering::SeqCst) == 0 {
                         info!(
@@ -2377,11 +2379,15 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                         // installed (--main-display-while-connected arranges
                         // the displays as the capture starts).
                         if let Some(cleanup) = on_flap {
-                            tokio::task::spawn_blocking(cleanup);
+                            tokio::task::spawn_blocking(move || {
+                                let _lease = lease;
+                                cleanup();
+                            });
                         }
                         was_zero = true;
                         continue;
                     }
+                    overlay_work = Some(lease);
                     match install_overlay(label, install, virtual_display::current_id(vd_id)).await
                     {
                         Ok(ovr) => {
@@ -2396,7 +2402,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                             // already settled, so the vd's live bounds are correct.
                             if restore_windows {
                                 let vd_id = virtual_display::current_id(vd_id);
+                                let task_work = overlay_work.clone();
                                 std::thread::spawn(move || {
+                                    let _lease = task_work;
                                     let moved = restore_gather_windows(vd_id);
                                     if moved > 0 {
                                         info!(
@@ -2418,7 +2426,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                             // inside attempt_auto_unlock.
                             if auto_unlock {
                                 let password = Arc::clone(&password);
+                                let task_work = overlay_work.clone();
                                 std::thread::spawn(move || {
+                                    let _lease = task_work;
                                     use std::sync::atomic::Ordering as AtomicOrdering;
                                     match attempt_auto_unlock(password.as_str()) {
                                         AutoUnlockOutcome::NotLocked
@@ -2503,7 +2513,12 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                             tokio::time::sleep(wait).await;
                         }
                     }
-                    if let Some(ovr) = slot.lock().expect("overlay mutex poisoned").take() {
+                    // Take it out first: in an `if let`, the guard would stay
+                    // held through the restore below (a shield hide, a
+                    // re-mirror, sleeps), and the RDP server thread locks this
+                    // slot after a re-mode.
+                    let taken = slot.lock().expect("overlay mutex poisoned").take();
+                    if let Some(ovr) = taken {
                         // Drop runs the actual restore + emits its own
                         // success/warn logs; don't claim a result here.
                         drop(ovr);
@@ -2562,7 +2577,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                         // the vd off (0,0); the gather reads each display's live
                         // bounds. Off-thread so the watcher loop isn't blocked.
                         if restore_windows {
+                            let task_work = overlay_work.clone();
                             std::thread::spawn(move || {
+                                let _lease = task_work;
                                 let moved = restore_gather_windows(physical_main_id);
                                 if moved > 0 {
                                     info!(
@@ -2596,7 +2613,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                             // lock (it arms its own, timed from ITS edge).
                             let generation = LOCK_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
                             let disconnect_ms = activity.now_ms();
+                            let lock_work = overlay_work.clone();
                             std::thread::spawn(move || {
+                                let _lease = lock_work;
                                 let delay = Duration::from_millis(lock_on_disconnect_delay_ms());
                                 std::thread::sleep(delay);
                                 // A client reconnecting late in the buffer only
@@ -2692,6 +2711,9 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                 }
                 _ => {}
             }
+            if now_zero {
+                drop(overlay_work.take());
+            }
             was_zero = now_zero;
         }
     });
@@ -2714,9 +2736,10 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
 /// `CGVirtualDisplay initWithDescriptor:` runs on that thread, and
 /// boosting it broke SCK's display enumeration — SCK couldn't see the
 /// freshly-registered virtual display for up to a minute on mstsc
-/// connection attempts. Workers-only works because the actual async
-/// work happens on workers; main thread just sits in
-/// `Runtime::block_on`.
+/// connection attempts. Note that the RDP server future itself is not on a
+/// worker: `block_on` polls it on the main thread, so the accept loop, the
+/// client loops (wire writes included) and the input handler run there,
+/// unboosted. Tasks spawned onto the runtime run on the boosted workers.
 ///
 /// `pthread_set_qos_class_self_np` has been stable since macOS 10.10
 /// (2014). Best-effort: errors are silently ignored — losing the boost
@@ -2740,8 +2763,7 @@ fn boost_thread_qos() {
 }
 
 fn main() -> Result<()> {
-    // One-shot helper mode for the virtual display (see
-    // `virtual_display::SELECT_MODE_ARG`); never reaches the server.
+    // One-shot helpers exit before config, credentials, runtime or server setup.
     #[cfg(target_os = "macos")]
     {
         let mut argv = std::env::args().skip(1);
@@ -2750,6 +2772,7 @@ fn main() -> Result<()> {
                 let spec = argv.next().unwrap_or_default();
                 std::process::exit(virtual_display::run_select_mode_helper(&spec));
             }
+            Some(permissions::PROBE_ARG) => std::process::exit(permissions::run_probe()),
             // --multi-monitor's display arrangement (see
             // `virtual_display::arrange_displays`).
             Some(virtual_display::ARRANGE_ARG) => {
@@ -2824,34 +2847,43 @@ fn parse_max_client_size(spec: &str) -> Result<(u16, u16), String> {
 /// identity to approve once — instead of going through an unsigned wrapper
 /// script that BTM re-flags on every rebuild. Mirrors the old
 /// `packaging/macrdp-launch` translation exactly (same keys, same defaults).
+#[cfg(test)]
 fn args_from_config(path: &Path) -> Result<Args> {
+    args_from_config_with_notes(path).map(|(args, _)| args)
+}
+
+/// [`args_from_config`], plus what's worth warning about in the file: keys
+/// macrdp doesn't read (a typo, a removed key, or one from a newer release
+/// that this binary would otherwise drop silently) and deprecated keys and
+/// flags. Logging isn't set up yet when the config is read, so the caller logs
+/// these afterwards.
+fn args_from_config_with_notes(path: &Path) -> Result<(Args, Vec<String>)> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading config file {}", path.display()))?;
 
-    let mut cfg: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        // Tolerate a leading `export ` (the file used to be shell-sourced).
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim().to_string();
-        let mut val = val.trim();
-        // Strip one layer of matching surrounding quotes.
-        for q in ['"', '\''] {
-            if val.len() >= 2 && val.starts_with(q) && val.ends_with(q) {
-                val = &val[1..val.len() - 1];
-                break;
-            }
-        }
-        cfg.insert(key, val.to_string());
-    }
+    let cfg = ConfigFile::parse(&text);
 
-    let on = |key: &str, default: bool| cfg.get(key).map(|v| v == "1").unwrap_or(default);
+    // Values worth a warning, collected while the keys are read.
+    let value_notes = std::cell::RefCell::new(Vec::<String>::new());
+    let note = |n: String| {
+        let mut notes = value_notes.borrow_mut();
+        if !notes.contains(&n) {
+            notes.push(n);
+        }
+    };
+    // An on/off key: 1/true/yes/on or 0/false/no/off (any case). Empty means
+    // not set; anything else is warned about and also means not set. Before
+    // 0.19.3 only `1` was on, so `ENABLE_H264=true` turned H.264 off.
+    let on = |key: &str, default: bool| match cfg.get(key).map(|v| v.trim()) {
+        None | Some("") => default,
+        Some(v) => config_bool::parse(v).unwrap_or_else(|| {
+            note(format!(
+                "config.env key {key}={v} is neither on nor off (use 1/0, true/false, \
+                 yes/no or on/off); using the default"
+            ));
+            default
+        }),
+    };
     let get =
         |key: &str, default: &str| cfg.get(key).cloned().unwrap_or_else(|| default.to_string());
 
@@ -3000,8 +3032,12 @@ fn args_from_config(path: &Path) -> Result<Args> {
         } else if on("VD_HIDPI", false) {
             argv.push("--virtual-display-hidpi".into());
         }
-        // Back-compat: old configs set CAPTURE_PRIMARY=1 with no PRIMARY_MODE.
-        let mut primary_mode = get("PRIMARY_MODE", "none");
+        // Back-compat: old configs set CAPTURE_PRIMARY=1 with no PRIMARY_MODE
+        // (or with PRIMARY_MODE=none, as the example config has it).
+        let mut primary_mode = get("PRIMARY_MODE", "none").trim().to_ascii_lowercase();
+        if primary_mode.is_empty() {
+            primary_mode = "none".to_string();
+        }
         if primary_mode == "none" && on("CAPTURE_PRIMARY", false) {
             primary_mode = "capture".to_string();
         }
@@ -3009,7 +3045,11 @@ fn args_from_config(path: &Path) -> Result<Args> {
             "detach" => argv.push("--detach-primary".into()),
             "capture" => argv.push("--capture-primary".into()),
             "shield" => argv.push("--shield-primary".into()),
-            _ => {}
+            "none" => {}
+            other => note(format!(
+                "config.env key PRIMARY_MODE={other} is not one of none, detach, \
+                 capture or shield; no primary-screen mode is used"
+            )),
         }
     }
     if let Some(layout) = cfg.get("KEYBOARD_LAYOUT") {
@@ -3181,11 +3221,27 @@ fn args_from_config(path: &Path) -> Result<Args> {
         // --multi-monitor: the most monitors a mid-session layout may have
         // (CaptureDisplay::monitor_count).
         ("MULTI_MONITOR_MAX", "MACRDP_MULTI_MONITOR_MAX"),
+        // The audit-file switches, documented in config.env.example under
+        // their environment names. Before 0.19.3 they had no effect there.
+        ("MACRDP_AUDIT_JSON", "MACRDP_AUDIT_JSON"),
+        ("MACRDP_AUDIT_LOG_MAX_BYTES", "MACRDP_AUDIT_LOG_MAX_BYTES"),
+        ("MACRDP_AUDIT_LOG_MAX_FILES", "MACRDP_AUDIT_LOG_MAX_FILES"),
     ] {
-        if let Some(val) = cfg.get(cfg_key) {
-            if !val.is_empty() {
-                std::env::set_var(env_var, val);
+        let Some(val) = cfg.get(cfg_key).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        // On/off keys are passed on as 1 or 0, so every reader sees the same
+        // spellings as the keys above; an unrecognised value is left unset.
+        if BRIDGED_ON_OFF_KEYS.contains(&cfg_key) {
+            match config_bool::parse(val) {
+                Some(b) => std::env::set_var(env_var, if b { "1" } else { "0" }),
+                None => note(format!(
+                    "config.env key {cfg_key}={val} is neither on nor off (use 1/0, \
+                     true/false, yes/no or on/off); using the default"
+                )),
             }
+        } else {
+            std::env::set_var(env_var, val);
         }
     }
 
@@ -3195,14 +3251,31 @@ fn args_from_config(path: &Path) -> Result<Args> {
     // rather than taking the last). Unset/empty → EXTRA_FLAGS or the default (6).
     let bitrate = cfg.get("BITRATE").filter(|b| !b.is_empty());
 
-    // EXTRA_FLAGS: space-separated escape hatch, appended verbatim — except a
-    // `--bitrate <val>` pair is skipped when the dedicated BITRATE key is set.
+    // CURSOR_SCALE (pointer size multiplier), same rule as BITRATE: when set,
+    // drop any `--cursor-scale <v>` or `--cursor-scale=<v>` from EXTRA_FLAGS so
+    // clap never rejects a duplicate and crash-loops the LaunchAgent.
+    let cursor_scale = cfg
+        .get("CURSOR_SCALE")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    // EXTRA_FLAGS: space-separated escape hatch, appended verbatim — except
+    // dedicated-key flags are skipped when their dedicated key is set.
     if let Some(extra) = cfg.get("EXTRA_FLAGS") {
         let mut toks = extra.split_whitespace();
         while let Some(tok) = toks.next() {
             if bitrate.is_some() && tok == "--bitrate" {
                 toks.next(); // consume its value so it isn't pushed either
                 continue;
+            }
+            if cursor_scale.is_some() {
+                if tok == "--cursor-scale" {
+                    toks.next(); // consume its value so it isn't pushed either
+                    continue;
+                }
+                if tok.starts_with("--cursor-scale=") {
+                    continue;
+                }
             }
             argv.push(tok.to_string());
         }
@@ -3211,11 +3284,253 @@ fn args_from_config(path: &Path) -> Result<Args> {
         argv.push("--bitrate".into());
         argv.push(bitrate.clone());
     }
+    if let Some(scale) = cursor_scale {
+        argv.push("--cursor-scale".into());
+        argv.push(scale.to_string());
+    }
+
+    let mut notes = cfg.notes(CONFIG_KEYS, DEPRECATED_CONFIG_KEYS);
+    notes.extend(deprecated_flag_notes(&argv, DEPRECATED_FLAGS));
+    notes.extend(value_notes.into_inner());
 
     // Re-parse through clap so every value is validated exactly as a CLI arg
     // would be (SocketAddr, numeric ranges, mutually-exclusive checks).
-    Args::try_parse_from(&argv)
-        .with_context(|| format!("config file {} produced invalid settings", path.display()))
+    let args = Args::try_parse_from(&argv)
+        .with_context(|| format!("config file {} produced invalid settings", path.display()))?;
+    Ok((args, notes))
+}
+
+/// Bridged `config.env` keys that are on/off switches (see
+/// `args_from_config_with_notes`).
+const BRIDGED_ON_OFF_KEYS: &[&str] = &[
+    "AUTO_RECONNECT",
+    "BLANK_RECOVERY",
+    "BLANK_RECOVERY_REACTIVATE",
+    "CAMERA_DUMP",
+    "CONN_GUARD",
+    "DETACH_RESTART_ON_STUCK",
+    "GUARD_EXEMPT_LOOPBACK",
+    "HEALTH_CHECK",
+    "MACRDP_AUDIT_JSON",
+    "MIC_DUMP",
+];
+
+/// Every `config.env` key the loader can read. A key is read only in some
+/// configurations (`VD_WIDTH` only with a virtual display, `CAPTURE_PRIMARY`
+/// only without `PRIMARY_MODE`), so "unknown" means "not in this list", not
+/// "not looked up this time". A test keeps it equal to the keys the loader
+/// reads; add a new key here when the loader starts reading it.
+const CONFIG_KEYS: &[&str] = &[
+    "ADAPTIVE_BITRATE",
+    "ALT_BACKTICK_SWITCH",
+    "ALT_Q_QUIT",
+    "ALT_SPACE_SPOTLIGHT",
+    "ALT_TAB_SWITCH",
+    "APP_SWITCHER_HUD",
+    "AUDIT_FILE",
+    "AUDIT_LOG",
+    "AUTO_RECONNECT",
+    "AUTO_UNLOCK",
+    "BIND",
+    "BITRATE",
+    "BLANK_RECOVERY",
+    "BLANK_RECOVERY_ARM_MS",
+    "BLANK_RECOVERY_ESTABLISHED_MAX_WAIT_MS",
+    "BLANK_RECOVERY_ESTABLISHED_MIN_QOE",
+    "BLANK_RECOVERY_ESTABLISHED_REPORTS",
+    "BLANK_RECOVERY_ESTABLISHED_WALL_REPORTS",
+    "BLANK_RECOVERY_HEAL_CONFIRM_MS",
+    "BLANK_RECOVERY_MAX_ATTEMPTS",
+    "BLANK_RECOVERY_MAX_CONSECUTIVE_DROPS",
+    "BLANK_RECOVERY_MAX_RTT_MS",
+    "BLANK_RECOVERY_MAX_WAIT_MS",
+    "BLANK_RECOVERY_MIN_QOE",
+    "BLANK_RECOVERY_MIN_RENDER_REPORTS",
+    "BLANK_RECOVERY_MIN_WALL_REPORTS",
+    "BLANK_RECOVERY_POST_ATTEMPT_WINDOW_MS",
+    "BLANK_RECOVERY_POST_ATTEMPT_ZEROS",
+    "BLANK_RECOVERY_REACTIVATE",
+    "BLANK_RECOVERY_RETRY_MS",
+    "CAMERA_DUMP",
+    "CAPTURE_NV12",
+    "CAPTURE_PRIMARY",
+    "CONN_GUARD",
+    "CURSOR_SCALE",
+    "DETACH_RESTART_ON_STUCK",
+    "ENABLE_AAC",
+    "ENABLE_CAMERA_REDIRECTION",
+    "ENABLE_DRIVE_REDIRECTION",
+    "ENABLE_H264",
+    "ENABLE_LOSSY_AUDIO",
+    "ENABLE_MAC_POINTER_MOVES",
+    "ENABLE_MICROPHONE_REDIRECTION",
+    "ENABLE_SMARTCARD_REDIRECTION",
+    "ENABLE_UDP_MULTITRANSPORT",
+    "ENABLE_USB_REDIRECTION",
+    "EXTRA_FLAGS",
+    "GUARD_COOLDOWN_BASE_SECS",
+    "GUARD_COOLDOWN_MAX_SECS",
+    "GUARD_EXEMPT_LOOPBACK",
+    "GUARD_FAILFAST_SECS",
+    "GUARD_FAIL_THRESHOLD",
+    "GUARD_MAX_PENDING",
+    "GUARD_RL_MAX",
+    "GUARD_RL_WINDOW_SECS",
+    "H264_MAX_UNACKED_FRAMES",
+    "HEALTHCHECK_FAILURES",
+    "HEALTHCHECK_INTERVAL_SECS",
+    "HEALTHCHECK_TIMEOUT_SECS",
+    "HEALTH_CHECK",
+    "HIDPI",
+    "KEYBOARD_LAYOUT",
+    "LOCK_ON_DISCONNECT",
+    "LOCK_ON_DISCONNECT_DELAY_MS",
+    "LOG_DIR",
+    "LOSSLESS_TEXT",
+    "MACRDP_AUDIT_JSON",
+    "MACRDP_AUDIT_LOG_MAX_BYTES",
+    "MACRDP_AUDIT_LOG_MAX_FILES",
+    "MAIN_DISPLAY_WHILE_CONNECTED",
+    "MAP_CTRL_TO_CMD",
+    "MAX_CLIENT_SIZE",
+    "MIC_DUMP",
+    "MULTI_MONITOR",
+    "MULTI_MONITOR_MAX",
+    "NETWORK_AUTODETECT",
+    "NO_REMAP_APPS",
+    "PASSWORD_FILE",
+    "PRIMARY_MODE",
+    "RELAY_FAILURE_WINDOW_SECS",
+    "RELAY_MAX_FAILURES",
+    "RELAY_SOCKET",
+    "RESTORE_WINDOWS_ON_DISCONNECT",
+    "REVERSE_SCROLL",
+    "RICH_CLIPBOARD",
+    "STATS_ENDPOINT",
+    "TLS_CERT",
+    "TLS_KEY",
+    "UDP_MIGRATE_EGFX",
+    "UNMINIMIZE",
+    "USB_PREFETCH_DEPTH",
+    "USB_STREAM_STALL_MS",
+    "USERNAME",
+    "USE_KEYCHAIN",
+    "VD_HEIGHT",
+    "VD_HIDPI",
+    "VD_WIDTH",
+    "VIRTUAL_DISPLAY",
+];
+
+/// Deprecated `config.env` keys and what to use instead (docs/compatibility.md,
+/// "How something is deprecated"). A deprecated key keeps working; startup
+/// logs a warning naming the replacement. Remove an entry only together with
+/// the key, in a major release.
+const DEPRECATED_CONFIG_KEYS: &[(&str, &str)] = &[];
+
+/// Deprecated command-line flags (also when given through `EXTRA_FLAGS`) and
+/// what to use instead; same rules as [`DEPRECATED_CONFIG_KEYS`].
+const DEPRECATED_FLAGS: &[(&str, &str)] = &[];
+
+/// A parsed `config.env`.
+struct ConfigFile {
+    values: std::collections::HashMap<String, String>,
+    /// In file order, for stable warnings.
+    order: Vec<String>,
+}
+
+impl ConfigFile {
+    /// Parse `key=value` lines: blank lines and `#` lines are skipped, a
+    /// leading `export ` is allowed (the file used to be shell-sourced), one
+    /// layer of matching quotes is removed, and, as in a shell, `#` after
+    /// whitespace starts a comment unless it is inside the quotes. Before
+    /// 0.19.3 such a comment became part of the value, so `KEY=1  # note` read
+    /// as something other than 1 and an on/off key silently stayed off.
+    ///
+    /// Lines may end in `\n`, `\r\n` or `\r`, and a UTF-8 byte-order mark at
+    /// the start is ignored (some Windows editors write one; it used to hide
+    /// the first key).
+    fn parse(text: &str) -> Self {
+        let mut values = std::collections::HashMap::new();
+        let mut order = Vec::new();
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        for line in text.split(['\n', '\r']) {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_string();
+            let val = config_value(val.trim());
+            if !values.contains_key(&key) {
+                order.push(key.clone());
+            }
+            values.insert(key, val);
+        }
+        Self { values, order }
+    }
+
+    fn get(&self, key: &str) -> Option<&String> {
+        self.values.get(key)
+    }
+
+    /// Warnings for keys not in `known` and for deprecated keys present.
+    fn notes(&self, known: &[&str], deprecated: &[(&str, &str)]) -> Vec<String> {
+        let mut notes = Vec::new();
+        for key in &self.order {
+            if let Some((_, instead)) = deprecated.iter().find(|(k, _)| k == key) {
+                notes.push(format!("config.env key {key} is deprecated; use {instead}"));
+            } else if !known.contains(&key.as_str()) {
+                notes.push(format!(
+                    "config.env key {key} is not one this version of macrdp reads; it has no \
+                     effect (a typo, a removed key, or one from a newer release?)"
+                ));
+            }
+        }
+        notes
+    }
+}
+
+/// One `config.env` value: surrounding quotes removed, and a trailing
+/// `# comment` (after whitespace, outside the quotes) dropped. Pure;
+/// unit-tested.
+fn config_value(raw: &str) -> String {
+    for q in ['"', '\''] {
+        if let Some(rest) = raw.strip_prefix(q) {
+            if let Some(end) = rest.find(q) {
+                let after = rest[end + q.len_utf8()..].trim_start();
+                if after.is_empty() || after.starts_with('#') {
+                    return rest[..end].to_string();
+                }
+            }
+            // An unmatched or mid-value quote: keep the value as written.
+            return raw.to_string();
+        }
+    }
+    let mut prev_space = false;
+    for (i, c) in raw.char_indices() {
+        if c == '#' && prev_space {
+            return raw[..i].trim_end().to_string();
+        }
+        prev_space = c.is_whitespace();
+    }
+    raw.to_string()
+}
+
+/// Warnings for deprecated flags in `argv` (`--flag` or `--flag=value`).
+fn deprecated_flag_notes(argv: &[String], deprecated: &[(&str, &str)]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (flag, instead) in deprecated {
+        let used = argv
+            .iter()
+            .any(|a| a == flag || a.strip_prefix(flag).is_some_and(|r| r.starts_with('=')));
+        if used {
+            notes.push(format!("flag {flag} is deprecated; use {instead}"));
+        }
+    }
+    notes
 }
 
 /// Log a startup credential failure once and write the auth-status file the
@@ -3282,9 +3597,15 @@ async fn async_main() -> Result<()> {
         .or_else(|| default_cert_dir().ok());
     // If launched with `--config <file>` (the LaunchAgent path), the file is the
     // sole source of truth — rebuild Args from it.
+    let mut config_notes = Vec::new();
     if let Some(cfg_path) = args.config.clone() {
-        args = args_from_config(&cfg_path)?;
+        (args, config_notes) = args_from_config_with_notes(&cfg_path)?;
     }
+    // Deprecated flags given directly on the command line.
+    config_notes.extend(deprecated_flag_notes(
+        &std::env::args().collect::<Vec<_>>(),
+        DEPRECATED_FLAGS,
+    ));
 
     // Research spike (Phase-1b USB-redirection go/no-go): run the UserHCI probe
     // and exit before any server/auth/capture setup. Requires the signed+
@@ -3323,6 +3644,9 @@ async fn async_main() -> Result<()> {
         }
     });
     logging::init(filter, args.log_dir.as_deref(), audit_file.as_deref());
+    for note in &config_notes {
+        warn!("{note}");
+    }
     info!(version = version::version(), "macrdp starting");
     for w in &log_notices {
         warn!("{w}");
@@ -3522,9 +3846,9 @@ async fn async_main() -> Result<()> {
     let cleanup_detach = detached_primary.clone();
     let cleanup_capture = captured_primary.clone();
     let cleanup_shield = shielded_primary.clone();
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        info!("shutdown signal received — exiting");
+    // Signal and idle permission restarts can race. Run the same cleanup
+    // exactly once, before process::exit bypasses the display guards' Drop.
+    let cleanup = move || {
         if let Some(ovr) = cleanup_detach.lock().expect("detach mutex poisoned").take() {
             drop(ovr); // re-enables the built-in display
         }
@@ -3556,6 +3880,14 @@ async fn async_main() -> Result<()> {
         // here, or a signal stop strands them pointing at the dead server.
         rdpdr::shutdown_cleanup();
         std::process::exit(0);
+    };
+    let once = std::sync::Once::new();
+    let shutdown = Arc::new(move || once.call_once(&cleanup));
+    let on_signal = shutdown.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        info!("shutdown signal received — exiting");
+        on_signal();
     });
 
     // Credentials first (#266): read and check the password BEFORE any setup
@@ -3668,22 +4000,19 @@ async fn async_main() -> Result<()> {
         }
     }
 
+    let session_tracker = capture::SessionTracker::default();
+    #[cfg(target_os = "macos")]
+    let permission_activity = permissions::ActivityHook::default();
     #[cfg(target_os = "macos")]
     {
         if !args.allow_sleep {
             prevent_sleep();
         }
-        ensure_screen_recording_access();
-        if !ensure_accessibility_access() {
-            warn!(
-                "Accessibility permission NOT granted. macrdp will appear in \
-                 System Settings → Privacy & Security → Accessibility. Enable \
-                 it, then RESTART macrdp. Without it, keyboard/mouse input \
-                 from RDP clients is silently dropped."
-            );
-        } else {
-            info!("Accessibility permission already granted");
-        }
+        permissions::start(
+            session_tracker.clone(),
+            permission_activity.clone(),
+            shutdown,
+        );
     }
     #[cfg(not(target_os = "macos"))]
     tracing::warn!("Built for a non-macOS target — capture is a static-rectangle stub.");
@@ -3809,7 +4138,6 @@ async fn async_main() -> Result<()> {
     // flags subsume --make-primary (each puts the virtual display
     // at (0,0)), so if both are set, only the lazy path runs.
 
-    let session_tracker = capture::SessionTracker::default();
     let headless = args.detach_primary || args.capture_primary || args.shield_primary;
     // (--lock-on-disconnect) Connection activity the pending lock consults so
     // it doesn't fire under a reconnect's handshake. None when the flag is off.
@@ -4164,6 +4492,9 @@ async fn async_main() -> Result<()> {
     // misses). Feeds the Ctrl→Cmd terminal suppression AND the app switcher's
     // MRU, so it's armed regardless of --map-ctrl-to-cmd.
     crate::input::init_focus_observer();
+    // Early in startup: a hung app must not hold up the RDP server thread for
+    // macOS's default 6 s per Accessibility call.
+    crate::input::bound_ax_calls();
 
     // App-switcher HUD overlay helper (macOS-only). Tell it which display to
     // center on (the captured one) and spawn it; it idles until a Cmd+Tab. Held
@@ -4441,9 +4772,15 @@ async fn async_main() -> Result<()> {
     // - the input release, so keys, buttons and modifiers still down are
     //   released when a connection ends.
     let mut hooks: Vec<Box<dyn ironrdp_server::ConnectionHandler>> = Vec::new();
+    // Loopback is exempt from the guard only when nothing but local programs
+    // can reach the server. A relay can name 127.0.0.1 as the client (HAProxy
+    // does for a local tunnel's connections), so with --relay-socket a
+    // loopback address may be anyone and counts like any other.
     hooks.extend(auth_guard::AuthGuardHandler::from_env(
-        args.bind.ip().is_loopback(),
+        args.bind.ip().is_loopback() && !args.relay_socket,
     ));
+    #[cfg(target_os = "macos")]
+    hooks.push(Box::new(permission_activity));
     hooks.push(Box::new(conn_hooks::FingerprintLogHook));
     // --relay-socket: refused relayed logons are capped across all addresses.
     let relay_limit = relay_limit::RelayLimit::from_env();
@@ -4512,10 +4849,7 @@ async fn async_main() -> Result<()> {
     // on (standard RDP server behavior); MACRDP_AUTO_RECONNECT=0 disables. The
     // server verifies the cookie a client returns, replaces it after every
     // connection and hourly, and invalidates it when a session is taken over.
-    let auto_reconnect = !matches!(
-        std::env::var("MACRDP_AUTO_RECONNECT").as_deref(),
-        Ok("0") | Ok("false") | Ok("FALSE")
-    );
+    let auto_reconnect = config_bool::env("MACRDP_AUTO_RECONNECT", true);
     let auto_reconnect_cookie = auto_reconnect.then(|| {
         let mut random_bits = [0u8; 16];
         match getrandom::getrandom(&mut random_bits) {
@@ -4736,13 +5070,29 @@ async fn async_main() -> Result<()> {
         args.bind.port(),
         username,
     );
-    if args.relay_socket {
+    let mut relay_source = if args.relay_socket {
         let path = local_socket::app_support_path(relay_socket::SOCKET_NAME)
             .context("--relay-socket: no home directory for the socket")?;
-        let mut source = relay_socket::RelaySource::bind(args.bind, &path, relay_limit)?;
-        return Ok(server.serve(&mut source).await?);
+        Some(relay_socket::RelaySource::bind(
+            args.bind,
+            &path,
+            relay_limit,
+        )?)
+    } else {
+        None
+    };
+    let serve = async {
+        match relay_source.as_mut() {
+            Some(source) => server.serve(source).await,
+            None => server.run().await,
+        }
+    };
+    // The server future runs on this (the main) thread; the heartbeat beside
+    // it lets the health watchdog see a call on it that never returns.
+    tokio::select! {
+        result = serve => Ok(result?),
+        never = health::server_heartbeat() => match never {},
     }
-    Ok(server.run().await?)
 }
 
 /// Resolves when the process receives SIGINT (Ctrl-C) or, on Unix, SIGTERM.
@@ -5018,6 +5368,215 @@ mod config_tests {
     }
 
     #[test]
+    fn config_value_drops_trailing_comments_like_a_shell() {
+        assert_eq!(config_value("1"), "1");
+        assert_eq!(config_value("1  # was 0"), "1");
+        assert_eq!(config_value("1\t# note"), "1");
+        // `#` not after whitespace is part of the value.
+        assert_eq!(config_value("a#b"), "a#b");
+        assert_eq!(config_value("\"--fps 24\""), "--fps 24");
+        assert_eq!(config_value("\"--fps 24\"  # flags"), "--fps 24");
+        assert_eq!(config_value("'/tmp/a #b'"), "/tmp/a #b");
+        assert_eq!(config_value("'it''s'"), "'it''s'");
+        assert_eq!(config_value("\"unterminated"), "\"unterminated");
+        assert_eq!(config_value(""), "");
+    }
+
+    /// The line the 2026-12-17 trial used: before inline comments were
+    /// handled, it read as "1  # TEMP …" and the setting silently stayed off.
+    #[test]
+    fn an_on_key_with_a_trailing_comment_is_on() {
+        let p = write_temp(
+            "inline_comment",
+            "ALT_BACKTICK_SWITCH=1  # TEMP #405 trial (was 0)\nALT_SPACE_SPOTLIGHT=1 # note\n",
+        );
+        let (a, notes) = args_from_config_with_notes(&p).unwrap();
+        assert!(a.alt_backtick_switch);
+        assert!(a.alt_space_spotlight);
+        assert!(notes.is_empty(), "{notes:?}");
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn unknown_and_deprecated_keys_are_reported() {
+        let cfg = ConfigFile::parse("BIND=0.0.0.0:3390\nBITRAT=8\nOLD_KEY=1\n");
+        assert_eq!(cfg.get("BIND").map(String::as_str), Some("0.0.0.0:3390"));
+        let notes = cfg.notes(&["BIND"], &[("OLD_KEY", "NEW_KEY")]);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("BITRAT") && notes[0].contains("not one this version"));
+        assert!(notes[1].contains("OLD_KEY is deprecated; use NEW_KEY"));
+    }
+
+    #[test]
+    fn deprecated_flags_are_found_in_both_forms() {
+        let argv: Vec<String> = ["macrdp", "--old-flag", "--other=1", "--gone=2"]
+            .map(String::from)
+            .to_vec();
+        let notes = deprecated_flag_notes(
+            &argv,
+            &[
+                ("--old-flag", "--new-flag"),
+                ("--gone", "--here"),
+                ("--absent", "--x"),
+            ],
+        );
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("--old-flag") && notes[1].contains("--gone"));
+        // `--other` isn't `--o`'s `=` form.
+        assert!(deprecated_flag_notes(&argv, &[("--o", "--x")]).is_empty());
+    }
+
+    /// A key read only in some configurations isn't "unknown" in the others
+    /// (seen on the Mac mini: `CAPTURE_PRIMARY` with `PRIMARY_MODE` set).
+    #[test]
+    fn keys_read_only_in_other_configurations_are_not_unknown() {
+        let p = write_temp(
+            "conditional_keys",
+            "VIRTUAL_DISPLAY=0\nVD_WIDTH=1920\nVD_HEIGHT=1080\nVD_HIDPI=1\n\
+             PRIMARY_MODE=shield\nCAPTURE_PRIMARY=1\nFORK_WORKERS=1\n",
+        );
+        let (_, notes) = args_from_config_with_notes(&p).unwrap();
+        fs::remove_file(&p).ok();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("FORK_WORKERS"));
+    }
+
+    /// `CONFIG_KEYS` is exactly the set of keys the loader reads (through
+    /// `cfg.get`, `on`, `get`, or the environment bridge table), so a new key
+    /// can't be reported as unknown and a removed one can't linger.
+    #[test]
+    fn config_keys_list_matches_the_loader() {
+        let source = include_str!("main.rs");
+        let begin = source
+            .find("fn args_from_config_with_notes(")
+            .expect("loader");
+        let loader = &source[begin..];
+        let loader = &loader[..loader.find("\n}\n").expect("loader end")];
+        let mut found = std::collections::BTreeSet::new();
+        let key_at = |rest: &str| -> Option<String> {
+            let rest = rest.trim_start().strip_prefix('"')?;
+            let key = &rest[..rest.find('"')?];
+            (!key.is_empty()
+                && key.starts_with(|c: char| c.is_ascii_uppercase())
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            .then(|| key.to_string())
+        };
+        for opener in ["on(", "get("] {
+            for (i, _) in loader.match_indices(opener) {
+                // Not the tail of a longer name (`target(`); `.get(` is fine.
+                let before = loader[..i].chars().last();
+                if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    continue;
+                }
+                if let Some(k) = key_at(&loader[i + opener.len()..]) {
+                    found.insert(k);
+                }
+            }
+        }
+        // The environment bridge: ("KEY", "MACRDP_…"), however rustfmt wraps it.
+        for (i, _) in loader.match_indices('(') {
+            let rest = &loader[i + 1..];
+            if let Some(k) = key_at(rest) {
+                let after = rest.trim_start()[k.len() + 2..].trim_start();
+                if after
+                    .strip_prefix(',')
+                    .is_some_and(|a| a.trim_start().starts_with("\"MACRDP_"))
+                {
+                    found.insert(k);
+                }
+            }
+        }
+        let listed: std::collections::BTreeSet<String> =
+            CONFIG_KEYS.iter().map(|k| k.to_string()).collect();
+        assert_eq!(
+            listed, found,
+            "CONFIG_KEYS differs from the keys the loader reads"
+        );
+    }
+
+    /// Every key `packaging/config.env.example` documents (commented or not)
+    /// is one the config loader reads: otherwise setting it silently does
+    /// nothing, as `MACRDP_AUDIT_JSON` did before 0.19.3. Checked against the
+    /// loader's source rather than by running it, because loading sets
+    /// process environment variables that other tests read.
+    #[test]
+    fn every_key_in_the_example_config_is_read() {
+        let example = include_str!("../packaging/config.env.example");
+        let source = include_str!("main.rs");
+        let begin = source
+            .find("fn args_from_config_with_notes(")
+            .expect("loader");
+        let loader = &source[begin..];
+        let loader = &loader[..loader.find("\n}\n").expect("loader end")];
+        let mut missing = Vec::new();
+        let mut count = 0;
+        for line in example.lines() {
+            let l = line.trim_start_matches('#').trim();
+            let Some((key, _)) = l.split_once('=') else {
+                continue;
+            };
+            if key.is_empty()
+                || !key
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            {
+                continue;
+            }
+            count += 1;
+            if !loader.contains(&format!("\"{key}\"")) {
+                missing.push(key.to_string());
+            }
+        }
+        assert!(count > 40, "found only {count} keys");
+        missing.dedup();
+        assert!(missing.is_empty(), "documented but never read: {missing:?}");
+    }
+
+    #[test]
+    fn cursor_scale_config_bridge() {
+        // Unset → default (1.0).
+        let p = write_temp("cs_default", "ENABLE_H264=1\n");
+        assert!((args_from_config(&p).unwrap().cursor_scale - 1.0).abs() < 1e-9);
+        fs::remove_file(&p).ok();
+
+        // CURSOR_SCALE alone maps to --cursor-scale.
+        let p = write_temp("cs_15", "CURSOR_SCALE=1.5\n");
+        assert!((args_from_config(&p).unwrap().cursor_scale - 1.5).abs() < 1e-9);
+        fs::remove_file(&p).ok();
+
+        // Empty CURSOR_SCALE is ignored and lets EXTRA_FLAGS through.
+        let p = write_temp(
+            "cs_empty",
+            "CURSOR_SCALE=\nEXTRA_FLAGS=\"--cursor-scale 1.75\"\n",
+        );
+        assert!((args_from_config(&p).unwrap().cursor_scale - 1.75).abs() < 1e-9);
+        fs::remove_file(&p).ok();
+
+        // CURSOR_SCALE wins over a stale `--cursor-scale <v>` in EXTRA_FLAGS
+        // without eating unrelated flags.
+        let p = write_temp(
+            "cs_dedup_space",
+            "EXTRA_FLAGS=\"--fps 24 --cursor-scale 1.25\"\nCURSOR_SCALE=2.0\n",
+        );
+        let a = args_from_config(&p).unwrap();
+        assert!((a.cursor_scale - 2.0).abs() < 1e-9);
+        assert_eq!(a.fps, Some(24));
+        fs::remove_file(&p).ok();
+
+        // CURSOR_SCALE also wins over `--cursor-scale=<v>` in EXTRA_FLAGS.
+        let p = write_temp(
+            "cs_dedup_eq",
+            "EXTRA_FLAGS=\"--fps 30 --cursor-scale=1.25\"\nCURSOR_SCALE=2.5\n",
+        );
+        let a = args_from_config(&p).unwrap();
+        assert!((a.cursor_scale - 2.5).abs() < 1e-9);
+        assert_eq!(a.fps, Some(30));
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
     fn multi_monitor_config_bridge() {
         let p = write_temp("mm1", "MULTI_MONITOR=1\nVIRTUAL_DISPLAY=1\n");
         let a = args_from_config(&p).unwrap();
@@ -5224,13 +5783,23 @@ mod config_tests {
     }
 
     #[test]
-    fn password_file_reads_and_strips_one_newline() {
+    fn password_file_reads_and_strips_line_endings() {
         let p = write_pw("pwf4", "s3cret\r\n");
         assert_eq!(read_password_file(&p).unwrap().as_str(), "s3cret");
         fs::remove_file(&p).ok();
 
-        let p = write_pw("pwf5", "two\n\n");
-        assert_eq!(read_password_file(&p).unwrap().as_str(), "two\n");
+        // Any number and kind of line endings, and a byte-order mark, as
+        // editors write them; the rest of the password is kept as is.
+        for (i, body) in ["two\n\n", "two\r", "\u{feff}two\r\n", "two"]
+            .iter()
+            .enumerate()
+        {
+            let p = write_pw(&format!("pwf5-{i}"), body);
+            assert_eq!(read_password_file(&p).unwrap().as_str(), "two", "{body:?}");
+            fs::remove_file(&p).ok();
+        }
+        let p = write_pw("pwf7", " sp ace\t\n");
+        assert_eq!(read_password_file(&p).unwrap().as_str(), " sp ace\t");
         fs::remove_file(&p).ok();
 
         let p = write_pw("pwf6", "\n");
@@ -5238,6 +5807,126 @@ mod config_tests {
         fs::remove_file(&p).ok();
 
         assert!(read_password_file(Path::new("/nonexistent/macrdp-pw")).is_err());
+    }
+
+    /// A flag set both by a key and in EXTRA_FLAGS takes the last value
+    /// instead of failing (the server used to refuse to start and launchd
+    /// restarted it in a loop).
+    #[test]
+    fn a_flag_given_twice_takes_the_last_value() {
+        let path = write_temp(
+            "dupflags",
+            "BIND=127.0.0.1:3390\nBITRATE=8\nENABLE_AAC=1\n\
+             EXTRA_FLAGS=\"--bind 0.0.0.0:3391 --bitrate=10 --enable-aac\"\n",
+        );
+        let args = args_from_config(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert_eq!(
+            args.bind.to_string(),
+            "0.0.0.0:3391",
+            "EXTRA_FLAGS comes later"
+        );
+        assert_eq!(args.bitrate, 8, "the BITRATE key is passed last");
+        assert!(args.enable_aac);
+
+        // A list flag still collects every value.
+        let args =
+            Args::try_parse_from(["macrdp", "--no-remap-apps", "a,b", "--no-remap-apps", "c"])
+                .unwrap();
+        assert_eq!(args.no_remap_apps, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_and_any_line_ending_are_read() {
+        let path = write_temp(
+            "bom",
+            "\u{feff}BIND=0.0.0.0:3390\rENABLE_AAC=1\r\nHIDPI=1\n",
+        );
+        let (args, notes) = args_from_config_with_notes(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert_eq!(args.bind.to_string(), "0.0.0.0:3390");
+        assert!(args.enable_aac);
+        assert!(args.hidpi);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn on_off_keys_take_every_common_spelling() {
+        let path = write_temp(
+            "onoff",
+            "ENABLE_H264=true\nENABLE_AAC=Yes\nHIDPI=on\nRICH_CLIPBOARD=off\n\
+             NETWORK_AUTODETECT=\nLOSSLESS_TEXT=2\n",
+        );
+        let (args, notes) = args_from_config_with_notes(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert!(args.enable_h264, "true is on (it used to turn H.264 off)");
+        assert!(args.enable_aac);
+        assert!(args.hidpi);
+        assert!(args.no_rich_clipboard, "off is off");
+        assert!(!args.no_network_autodetect, "empty means the default");
+        assert!(!args.no_lossless_text, "an unknown value means the default");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("LOSSLESS_TEXT=2"), "{notes:?}");
+    }
+
+    #[test]
+    fn primary_mode_is_read_the_same_whatever_its_case() {
+        let mode = |body: &str| {
+            let path = write_temp("pmode", &format!("VIRTUAL_DISPLAY=1\n{body}"));
+            let (args, notes) = args_from_config_with_notes(&path).unwrap();
+            fs::remove_file(&path).ok();
+            let m = if args.capture_primary {
+                "capture"
+            } else if args.shield_primary {
+                "shield"
+            } else if args.detach_primary {
+                "detach"
+            } else {
+                "none"
+            };
+            (m, notes)
+        };
+        assert_eq!(mode("PRIMARY_MODE=Shield\n").0, "shield");
+        assert_eq!(mode("PRIMARY_MODE= detach\n").0, "detach");
+        // The old key still applies when the mode is none, empty or absent.
+        assert_eq!(mode("PRIMARY_MODE=none\nCAPTURE_PRIMARY=1\n").0, "capture");
+        assert_eq!(mode("PRIMARY_MODE=\nCAPTURE_PRIMARY=1\n").0, "capture");
+        assert_eq!(mode("CAPTURE_PRIMARY=1\n").0, "capture");
+        assert_eq!(mode("PRIMARY_MODE=shield\nCAPTURE_PRIMARY=1\n").0, "shield");
+        let (m, notes) = mode("PRIMARY_MODE=sheild\n");
+        assert_eq!(m, "none");
+        assert!(
+            notes.iter().any(|n| n.contains("PRIMARY_MODE=sheild")),
+            "{notes:?}"
+        );
+    }
+
+    /// Bridged on/off keys reach their readers as 1 or 0. (Only runtime code
+    /// reads MACRDP_DETACH_RESTART_ON_STUCK, so setting it here is safe.)
+    #[test]
+    fn bridged_on_off_keys_are_passed_on_as_1_or_0() {
+        const VAR: &str = "MACRDP_DETACH_RESTART_ON_STUCK";
+        std::env::remove_var(VAR);
+        let path = write_temp("bridge1", "DETACH_RESTART_ON_STUCK=maybe\n");
+        let (_, notes) = args_from_config_with_notes(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert!(
+            std::env::var(VAR).is_err(),
+            "an unknown value is not passed on"
+        );
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("DETACH_RESTART_ON_STUCK=maybe")));
+
+        let path = write_temp("bridge2", "DETACH_RESTART_ON_STUCK=Off\n");
+        args_from_config_with_notes(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert_eq!(std::env::var(VAR).as_deref(), Ok("0"));
+        std::env::remove_var(VAR);
+
+        for key in BRIDGED_ON_OFF_KEYS {
+            assert!(CONFIG_KEYS.contains(key), "{key} is not a known key");
+        }
     }
 
     #[test]

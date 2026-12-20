@@ -15,10 +15,47 @@ then delete; promote a parked item to *In flight* when work actually starts.
   `-usb` DMG), and a full signed build with them was checked (the USB-entitled server and the
   controller launch). Still to see: the first notarized release with it. The new certificate lasts
   13 months, not 5 years: renew in December 2027, and regenerate the profiles again then.
-- [ ] **v0.17.2: on `main`, not released.** #373 (a sharp picture for small clients without H.264,
-  e.g. the iPhone Windows App) and #380 (an option to list "macrdp Microphone" only during a session,
-  the mic half of #374). Add rophy's connect-time auto-detect change when its pin bump lands (below),
-  then release.
+- [ ] **1.0 gates** (`docs/production-readiness-roadmap.md`, "Road to 1.0"): (1) a couple of weeks
+  of only patch releases (v0.19.x) in real use; (2) the compatibility promise, drafted in
+  `docs/compatibility.md`, plus its "Before 1.0" list: done (unknown-key warnings and the
+  deprecation mechanism, #410/#412); (3) a copy on the client no longer aborts a file paste in
+  progress: done (#422), live-verified 2026-12-20 on the mini with Windows 11 mstsc: a 408 MB file
+  pasted while a new copy was made on the client finished 40 s after that copy, byte-exact (SHA-256
+  matched the original). Also
+  before 1.0: a 48 h soak of the release candidate (the last was v0.11.2), and ideally the two
+  advisories published.
+- [ ] **The 2026-12-16 mini freeze: follow-up.** Root cause likely, not proven: the server runs on the
+  main thread and a synchronous call there never returned (WindowServer logged `universalaccessd`
+  failing its pings from the session's connect; on the mini it fails them all day, with or without a
+  session, so it is a background factor). #401 (released in v0.19.1; 10+ h on the mini with no false
+  restart) turns a repeat into a restart plus
+  `~/Library/Logs/macrdp-stall-<time>.txt`. When one appears, read the main thread's stack and move
+  that call off the server thread (Cmd+` and Cmd+Space moved to their own thread on 2026-12-18;
+  still on it: the Ctrl→Cmd front-app check, the switcher's front-app lookup and first-press process
+  scan). Not caught by #401: a server future
+  waiting forever on an `await`.
+- [ ] **Upstream IronRDP to pick up at the next pin bump** (reviewed 2026-12-18; most by Marc-André Moreau
+  of Devolutions). None retires one of our divergences.
+  - #2840 (open): `DisplayContext::max_pointer_size`. At our pin a pointer above the client's limit
+    (32, or 96) is dropped silently unless the client negotiated 384×384 (known-quirks, oversized
+    cursor note); clamp `cursor/mod.rs::clamp_pointer_size` to it. Before then, worth logging each
+    client's large-pointer flags at connect to see which clients are affected.
+  - #2839 (open): Windows App on Windows over RemoteFX (bitmap path) disconnected on the second frame
+    when offered both RemoteFX flavours; we advertise both. A free fix, nothing to change here.
+  - #2695 (merged): `DisplayUpdate::GraphicsResize`, a live resize without a full reactivation (try
+    for live resize on the headless paths after mstsc and multi-monitor tests); a reactivation no
+    longer calls `request_initial_size`, so `suppress_next_adopt` and `AdoptResetHook` become dead
+    code. `DisplayUpdate::Resize` still reactivates, so blank recovery's bare reactivation is
+    unaffected.
+  - #2845 (open): `ironrdp-keyboard-layout`, Windows layouts emulated from scancodes. Could replace
+    most of `keyboard_layout.rs` for Windows clients (keep the Mac-client exception and auto-unlock's
+    `reverse_map`); check the tables' licensing first.
+  - Breaking: #2730 adds EGFX `CapabilitySet::V12_1`/`V12_2` (not non-exhaustive), so
+    `h264.rs::caps_indicate_avc`'s exhaustive match needs arms (false). Rebase friction in the
+    acceptor from #2699 (sspi 0.24) and #2716 (time zone) where divergences (7)/(8) live, and in dvc
+    `server.rs` from #2642. Others' breaking server PRs to check: #2737, #2656, #2632/#2654/#2682,
+    #2379, #2724 (extended monitor data, divergence 36).
+  - Free fixes: #2642 (data before a DVC's Create Response no longer ends the session), #2643, #2621.
 - [ ] **Pin bump to fork `ea42b9bd4`** (fork PR #13 merged 2026-12-13, divergence 35: the connect-time
   auto-detect phase becomes opt-in, the bandwidth figure comes from the session's large writes, and
   the first result goes out without waiting for a tick; first picture ~1.8 s sooner on a slow link).
@@ -29,29 +66,28 @@ then delete; promote a parked item to *In flight* when work actually starts.
 - [ ] **#374, camera half:** list "macrdp Camera" only during a session (the mic half is #380). macrdp
   would signal the camera extension at connect and disconnect, and the extension adds or removes its
   device. Needs a reboot per test (a changed extension loads only after a restart).
-- [ ] **wakewon's draft PRs #375–#379** (reviewed 2026-12-13, no malicious code or prompt injection
-  found): #375 (adaptive icons) CI passed, asked whether it's ready to merge; #376 (permissions),
-  #377 (translations: asked for one `.lproj` file per language) and #379 (RemoteFX Progressive,
-  overlaps #373) have comments; #378 (per-connection virtual displays) has changes requested for a
-  privacy regression (the remote session's windows land on the Mac's visible screen on disconnect,
-  and reconnects un-blank it).
-- [ ] **No sound on some connections: fix released in v0.17.1 (#368), watch it fire live.** A
-  ScreenCaptureKit audio stream bound while the virtual display is re-moded can deliver only zeros all
-  session (captured live 2026-12-10 on v0.17.0: `waves_per_sec=0.0` while Firefox played; any connection
-  that re-modes, not only the first after a restart). `src/audio_stale.rs` rebinds a stream that is all
-  zeros while CoreAudio says something plays. The mini runs it since 2026-12-10; 4 test rounds had sound
-  (138–482 ms to the first audible samples) and the rebind wasn't needed, so it hasn't been seen firing
-  yet (no connection to the mini between the v0.17.1 install and 2026-12-13). Check:
-  `grep "delivered only silence" ~/Library/Logs/macrdp.log` and `stale_rebuilds=` on the
-  `first audible samples` lines.
+- [ ] **Outside PRs waiting on their authors.** wakewon: #378 (per-connection virtual displays),
+  #379 (RemoteFX Progressive, on hold), #391.
 - [ ] **Publish the two security advisories once their CVE IDs arrive** (requested for both; fixed in
   v0.16.0).
-- [ ] **Mini housekeeping.** The menu-bar controller there is v0.15.0 (update to v0.17.x for the
-  relay switch and, after v0.17.2, the microphone option; the mic driver needs updating too); old app
-  backups in `~` can go. (`RUST_LOG` is back to info since 2026-12-11.)
+- [ ] **Mini housekeeping.** Server and controller are on v0.19.1 (since 2026-12-17; v0.19.0 backups
+  `~/macrdp-0.19.0-app-bak` and `~/macrdp-0.19.0-controller-bak`). The older app backups in `~`
+  (`macrdp-*-bak`, from v0.11.2 on) can go. Check that its "macrdp Microphone" driver is current (the
+  session-only option, #380, needs the new one; updating it asks for an admin password).
+  (`RUST_LOG` is back to info since 2026-12-11.)
 - [ ] **Video stays blocky after a burst of congestion** (known issue in the v0.16/v0.17 notes): the
   adaptive bitrate can stay low for a while afterwards. Investigate from the mini's logs like the audio
-  bug; on an all-wired setup a fixed bitrate avoids it.
+  bug; on an all-wired setup a fixed bitrate avoids it. A live resize now restarts the controller at
+  the configured bitrate (#411). That did not stop mstsc's protocol errors when its window moves
+  between monitors: the low bitrate was a symptom (known-quirks, the 0xd06 note).
+- [ ] **mstsc 0xd06 after moving between monitors: confirm the ClearCodec sequence fix.** The
+  refinement restarted its sequence number at 0 on every ResetGraphics (each live resize), against
+  MS-RDPEGFX 2.2.4.1 (known-quirks, the 0xd06 note). The fix runs on the mini since 2026-12-19
+  10:46 UTC with lossless text back on (the `LOSSLESS_TEXT=0` test is over; config backup
+  `config.env.before-pr419`): 13 resizes clean so far. Keep using it for a few days; a
+  `GfxEventDecodingW2S1PduFailed` in Event Viewer or a 0xd06 drop ~40 s after a move would mean
+  it isn't the whole story. For certainty, debug logging for the refinement shows each frame sent
+  after a resize. The controller has a switch for it now (Settings › Media › Sharp text).
 - [ ] **A library target (`src/lib.rs`) so other programs can embed macrdp** (capture, encoding,
   input, the auth guard), with the binary as one user of it. Not started.
 - [ ] **IronRDP:** #2663 (the RDPEUDP final ACK) awaits review. Upstream candidate: the public
@@ -59,7 +95,6 @@ then delete; promote a parked item to *In flight* when work actually starts.
   `--relay-socket`; would retire part of divergence 15).
 - [ ] **CI flake:** `conn_test::a_bare_connect_does_not_replace_the_live_h264_context` ("Connection
   reset by peer", seen once on macOS CI): fix the port-probe race.
-- [ ] **Optional:** `picky-asn1-der` 0.5.8 (an NTLM/SPNEGO fix) when picky picks it up.
 
 - [ ] **LaunchAgent ProcessType: #331 and #335 merged** (Start/Restart reload an agent still loaded
   as a daemon). The mini runs main + #335 since 2026-11-30 (v0.12.0-32-gc575c0d; the controller
@@ -81,12 +116,6 @@ then delete; promote a parked item to *In flight* when work actually starts.
 - [ ] **Blank modes (#323, #328 merged): try a `--shield-primary` session** — a right-side Dock appears
   at the remote screen's right edge, all four hot corners work, and both stay so after the client
   resizes the window. Unverified: an auto-hidden menu bar.
-
-- [ ] **Controller: Display captions are cut off with "…" (2026-11-28).** In the Display section's
-  grouped form (its Picker rows make the form lay rows out single-line), long captions truncate.
-  `.fixedSize(horizontal: false, vertical: true)` makes them wrap but the last row then overflows
-  its box (the form under-measures it); tried and reverted. Needs another layout (for example the
-  caption as the toggle's second line, or a footer).
 
 - [ ] **Check v0.12.0's new settings live on the mini.** Released 2026-11-27 after a clean 54 h soak
   of v0.11.2; the mini runs it (`VD_HIDPI=auto`, `MAIN_DISPLAY_WHILE_CONNECTED=1`, `RUST_LOG=info`;

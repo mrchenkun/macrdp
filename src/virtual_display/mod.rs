@@ -14,11 +14,11 @@ mod private_api;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    arrange_displays, arrange_displays_for_session, is_hidpi_virtual_display, online_display,
-    online_display_ids, right_edge_excluding, run_arrange_helper, run_select_mode_helper,
-    screen_is_locked, shield_keeps_physical_main, take_detach_reenable_failed, CapturedPrimary,
-    DetachedPrimary, PrimaryOverride, ShieldedPrimary, VirtualDisplay, ARRANGE_ARG,
-    FOR_SESSION_ARG, SELECT_MODE_ARG,
+    activate_without_windows, arrange_displays, arrange_displays_for_session,
+    is_hidpi_virtual_display, online_display, online_display_ids, right_edge_excluding,
+    run_arrange_helper, run_select_mode_helper, screen_is_locked, shield_keeps_physical_main,
+    take_detach_reenable_failed, CapturedPrimary, DetachedPrimary, PrimaryOverride,
+    ShieldedPrimary, VirtualDisplay, ARRANGE_ARG, FOR_SESSION_ARG, SELECT_MODE_ARG,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -533,6 +533,11 @@ mod macos {
         }
     }
 
+    /// The display helpers (mode selection, arrangement) are waited for on the
+    /// thread that serves RDP, so one stuck in a display reconfiguration must
+    /// not hold it forever. They normally finish within a second.
+    const DISPLAY_HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
     /// Select a mode from the display's own list, in a short-lived helper
     /// process. `Ok(false)` when the display doesn't list it.
     ///
@@ -553,7 +558,8 @@ mod macos {
             "--ignored",
         ])
         .env(TEST_SELECT_MODE_ENV, &spec);
-        let out = cmd.output().context("starting the display-mode helper")?;
+        let out = crate::command::run_with_timeout(cmd, DISPLAY_HELPER_TIMEOUT)
+            .map_err(|e| anyhow!("display-mode helper: {e}"))?;
         match out.status.code() {
             Some(HELPER_SELECTED) => Ok(true),
             Some(HELPER_NOT_LISTED) => Ok(false),
@@ -579,6 +585,12 @@ mod macos {
     /// mechanism and its maintenance/fallback notes.
     pub fn screen_is_locked() -> Option<bool> {
         private_api::screen_is_locked()
+    }
+
+    /// Bring `pid` to the front without making it open a window (a
+    /// windowless Finder). See `private_api::activate_without_windows`.
+    pub fn activate_without_windows(pid: libc::pid_t) -> bool {
+        private_api::activate_without_windows(pid)
     }
 
     /// How the virtual display lookup sees display `id`.
@@ -707,9 +719,8 @@ mod macos {
             if for_session {
                 cmd.arg(FOR_SESSION_ARG);
             }
-            let out = cmd
-                .output()
-                .context("starting the display-arrange helper")?;
+            let out = crate::command::run_with_timeout(cmd, DISPLAY_HELPER_TIMEOUT)
+                .map_err(|e| anyhow!("display-arrange helper: {e}"))?;
             if out.status.success() {
                 Ok(())
             } else {

@@ -43,14 +43,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var plistURL: URL { home.appendingPathComponent("Library/LaunchAgents/\(label).plist") }
 
     var timer: Timer?
-    private var appearanceObservation: NSKeyValueObservation?
+    var appearanceObservation: NSKeyValueObservation?
 
     /// The tabbed Settings window (SettingsWindow.swift); nil while closed.
     var settingsWindowController: SettingsWindowController?
+    var setupWindowController: SetupWindowController?
+    var aboutWindowController: AboutWindowController?
+    lazy var setupModel = SetupModel(controller: self)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory) // menu-bar only, no Dock icon
         installMainMenu() // so the Settings window's text fields get edit shortcuts
+        observeAppearanceAndLanguage()
         if let button = statusItem.button {
             button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "macrdp")
             button.image?.isTemplate = true
@@ -60,14 +64,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         rebuildMenu()
         refreshGlyph()
-        if Bundle.main.url(forResource: "macrdp-icon", withExtension: "png") != nil {
-            appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.initial, .new]) { app, _ in
-                let dark = app.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                app.applicationIconImage = AdaptiveAppIcon.image(for: Bundle.main.bundleURL, dark: dark)
-            }
-        }
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             self?.refreshGlyph()
+            self?.setupModel.monitor()
         }
         // Bring an installed agent's plist up to date (e.g. add ProcessType).
         // No reload: that would end a connected session. launchd reads the new
@@ -76,7 +75,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
            let serverApp = locateServerApp() {
             installLaunchAgent(serverApp: serverApp)
         }
-                // After the status item is up, so the welcome's "Show Menu" can open it.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(settingsClosed(_:)),
+            name: NSWorkspace.didDeactivateApplicationNotification, object: nil)
+        // Route explicit launches and reopens using the same permission report.
         DispatchQueue.main.async { [weak self] in
             self?.showFirstLaunchWelcomeIfNeeded()
             self?.offerSmartcardHandlerUpdateIfNeeded()
@@ -100,16 +102,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func refreshGlyph() {
         let st = agentState()
+        aboutWindowController?.update(loaded: st.loaded, pid: st.pid)
+        setupModel.refresh(pid: st.pid)
         let running = st.pid != nil
         // Dim the menu-bar icon when the server isn't running so state is
         // glanceable without opening the menu.
         let blocked = running && authStatus() != nil
         statusItem.button?.alphaValue = running && !blocked ? 1.0 : 0.4
-        statusItem.button?.toolTip = blocked
-            ? "macrdp: waiting for a valid password"
-            : running
-            ? "macrdp: running (pid \(st.pid!))"
-            : (st.loaded ? "macrdp: stopped" : "macrdp: not installed")
+        statusItem.button?.toolTip = serverTitle(st, blocked: blocked)
+    }
+
+    private func serverTitle(_ state: (loaded: Bool, pid: Int?), blocked: Bool) -> String {
+        guard state.loaded else { return L("macrdp — not installed") }
+        guard let pid = state.pid else { return L("macrdp — stopped") }
+        return blocked
+            ? L("macrdp — waiting for a valid password")
+            : L("macrdp — running (pid %@)", String(pid))
     }
 
     // MARK: - Server status (parsed from the log)
@@ -126,30 +134,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
     }
 
-    /// Latest TCC grant state the server logged (nil = not seen in recent log).
-    /// The server logs "<X> permission already granted" / "<X> permission NOT
-    /// granted" at startup; we can't query another process's TCC directly.
-    func permissionStatus() -> (screen: Bool?, accessibility: Bool?) {
-        var screen: Bool?
-        var ax: Bool?
-        for line in logTail() { // later lines win → most recent startup
-            if line.contains("Screen Recording permission already granted") { screen = true } else if line
-                .contains("Screen Recording permission NOT granted") { screen = false }
-            if line.contains("Accessibility permission already granted") { ax = true } else if line
-                .contains("Accessibility permission NOT granted") { ax = false }
-        }
-        return (screen, ax)
-    }
-
     /// Why the server is waiting for a password, from its auth-status file
     /// (nil when it isn't). Only meaningful while the server is running.
     func authStatus() -> String? {
         guard let text = try? String(contentsOf: authStatusURL, encoding: .utf8) else { return nil }
+        let fromFile: Bool
+        if case .file = passwordSource { fromFile = true } else { fromFile = false }
         switch text.split(separator: "\n").first.map(String.init) {
-        case "wrong-password": return "The password in the Keychain is wrong"
-        case "no-password": return "No password in the Keychain"
+        case "wrong-password":
+            return fromFile ? L("The password in the password file is wrong")
+                : L("The password in the Keychain is wrong")
+        case "no-password":
+            return fromFile ? L("The password file can't be read")
+                : L("No password in the Keychain")
         default: return nil
         }
+    }
+
+    /// Where the server reads its password, from the saved config.
+    var passwordSource: PasswordSource {
+        configPasswordSource(readConfig(), user: NSUserName())
+    }
+
+    /// The Keychain account the server reads (USERNAME, else this user).
+    var keychainAccount: String {
+        if case .keychain(let account) = passwordSource { return account }
+        return NSUserName()
+    }
+
+    var usesKeychain: Bool {
+        if case .keychain = passwordSource { return true }
+        return false
     }
 
     /// Most recent error worth surfacing (auth failure / port in use / panic).
@@ -157,9 +172,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for raw in logTail().reversed() {
             let line = raw.replacingOccurrences(
                 of: "\u{1b}\\[[0-9;]*m", with: "", options: .regularExpression)
-            if line.contains("authentication failed") { return "Login failed — check the account password" }
-            if line.contains("Address already in use") { return "Port in use — another server is bound to :3390" }
-            if line.contains("panicked") { return "Server crashed — see Open Logs" }
+            if line.contains("authentication failed") { return L("Login failed — check the account password") }
+            if line.contains("Address already in use") { return L("Port in use — another server is bound to :3390") }
+            if line.contains("panicked") { return L("Server crashed — see Open Logs") }
         }
         return nil
     }
@@ -173,11 +188,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
 
         let st = agentState()
-        let header: String
-        if !st.loaded { header = "macrdp — not installed" }
-        else if st.pid != nil, authStatus() != nil { header = "macrdp — waiting for a valid password" }
-        else if let pid = st.pid { header = "macrdp — running (pid \(pid))" }
-        else { header = "macrdp — stopped" }
+        let header = serverTitle(st, blocked: st.pid != nil && authStatus() != nil)
         let h = NSMenuItem(title: header, action: nil, keyEquivalent: "")
         h.isEnabled = false
         menu.addItem(h)
@@ -192,25 +203,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let e = NSMenuItem(title: "⚠️ \(why)", action: nil, keyEquivalent: "")
             e.isEnabled = false
             menu.addItem(e)
-            menu.addItem(item("Re-enter Password…", #selector(fixPassword)))
+            // A password file is the user's to fix; the server re-reads it.
+            if usesKeychain {
+                menu.addItem(item(L("Re-enter Password…"), #selector(fixPassword)))
+            }
         }
         menu.addItem(.separator())
 
         // Show the tabbed Settings window (where all the config options now live).
-        menu.addItem(item("Show macrdp…", #selector(showSettings)))
+        menu.addItem(item(L("Show macrdp…"), #selector(openControllerWindow)))
+        let snapshot = setupModel.store.read(pid: st.pid)
+        let setup = item(SetupText.guide, #selector(showSetupGuide))
+        if let snapshot, !snapshot.screen || !snapshot.accessibility || snapshot.restartNeeded {
+            setup.image = NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: SetupText.attention)
+        }
+        menu.addItem(setup)
+        menu.addItem(languageMenuItem())
         menu.addItem(.separator())
 
         let running = st.pid != nil
         if running {
-            menu.addItem(item("Stop", #selector(stop)))
-            menu.addItem(item("Restart", #selector(restart)))
+            menu.addItem(item(L("Stop"), #selector(stop)))
+            menu.addItem(item(L("Restart"), #selector(restart)))
         } else {
             // Start self-installs the LaunchAgent + onboards the password on
             // first run, so it's always actionable (no Terminal step needed).
-            menu.addItem(item(st.loaded ? "Start" : "Start (first run sets up)", #selector(start)))
+            menu.addItem(item(st.loaded ? L("Start") : L("Start (first run sets up)"), #selector(start)))
         }
         menu.addItem(.separator())
-        menu.addItem(item("Quit Controller", #selector(quit)))
+        menu.addItem(item(L("Quit Controller"), #selector(quit)))
     }
 
     func item(_ title: String, _ sel: Selector) -> NSMenuItem {
@@ -225,28 +246,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Self-install on first run: locate the server app, onboard the Keychain
         // password, write + register the LaunchAgent — no Terminal step needed.
         guard let serverApp = locateServerApp() else {
-            alert(style: .warning, "Can't find macrdp.app",
-                  "Move both macrdp.app and macrdp Controller into /Applications "
-                  + "(or ~/Applications), then click Start again.")
+            alert(style: .warning, L("Can't find macrdp.app"),
+                  L("Move macrdp.app and macrdp Controller to /Applications or ~/Applications, then click Start again."))
             return
         }
-        if !hasKeychainPassword() {
+        if usesKeychain && !hasKeychainPassword() {
             guard promptAndStorePassword() else { return } // user cancelled
         }
         ensureConfigExists()
-        let firstInstall = !FileManager.default.fileExists(atPath: plistURL.path)
         // An older plist (e.g. one without ProcessType) is brought up to date
         // here, where the user asked for a (re)start anyway. The launch-time
         // rewrite (applicationDidFinishLaunching) leaves launchd on its loaded
         // copy, so reload too when the loaded agent still runs as a daemon.
-        let changed = installLaunchAgent(serverApp: serverApp)
-        if !firstInstall && (changed || loadedAsDaemon()) {
-            reloadAgent()
-        }
-        ensureLoaded()
-        _ = run("/bin/launchctl", ["kickstart", "-k", service])
+        loadAndStart(serverApp: serverApp)
         refreshGlyph()
-        if firstInstall { remindPermissions() }
+        setupModel.monitor()
     }
 
     @objc func stop() {
@@ -255,6 +269,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func restart() { start() }
+
+    private func loadAndStart(serverApp: URL) {
+        let changed = installLaunchAgent(serverApp: serverApp)
+        let previous = agentState()
+        let reload = previous.loaded && (changed || loadedAsDaemon())
+        if reload { reloadAgent() } else { ensureLoaded() }
+        _ = run("/bin/launchctl", FirstLaunch.startArguments(
+            service: service, running: previous.pid != nil, reloaded: reload))
+    }
 
     func ensureLoaded() {
         guard !agentState().loaded, FileManager.default.fileExists(atPath: plistURL.path) else { return }
@@ -282,7 +305,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             print("plist:      \(plistURL.path)")
             print("config:     \(configURL.path)")
             print("log:        \(logURL.path)")
-            print("password:   \(hasKeychainPassword() ? "set" : "MISSING")")
+            switch passwordSource {
+            case .keychain(let account):
+                print("password:   Keychain (\(account)): \(hasKeychainPassword() ? "set" : "MISSING")")
+            case .file(let path): print("password:   file \(path)")
+            case .conflict: print("password:   PASSWORD_FILE and USE_KEYCHAIN=1 both set; the server won't start")
+            case .other: print("password:   not from the Keychain or a file (USE_KEYCHAIN=0)")
+            }
             return 0
         }
         guard let serverApp = locateServerApp() else {
@@ -291,13 +320,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return 1
         }
         ensureConfigExists()
-        if installLaunchAgent(serverApp: serverApp) || loadedAsDaemon() { reloadAgent() }
-        ensureLoaded()
-        _ = run("/bin/launchctl", ["kickstart", "-k", service])
+        loadAndStart(serverApp: serverApp)
         print("installed: \(plistURL.path) -> \(serverApp.path)")
-        if !hasKeychainPassword() {
+        if usesKeychain && !hasKeychainPassword() {
             print("note: Keychain password not set — store it with:")
-            print("  security add-generic-password -U -s macrdp -a \(NSUserName()) -w '<password>'")
+            print("  security add-generic-password -U -s macrdp -a \(keychainAccount) -w '<password>'")
         }
         return 0
     }
@@ -386,36 +413,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Keychain via the `security` CLI, so we write it the same way — keeping the
     /// item's access context as /usr/bin/security so no read-time prompt appears.
     func hasKeychainPassword() -> Bool {
-        run("/usr/bin/security", ["find-generic-password", "-s", "macrdp", "-a", NSUserName()]).code == 0
+        run("/usr/bin/security", ["find-generic-password", "-s", "macrdp", "-a", keychainAccount]).code == 0
     }
 
     @discardableResult
     func promptAndStorePassword() -> Bool {
+        let account = keychainAccount
         let a = NSAlert()
-        a.messageText = "Enter your macOS account password"
-        a.informativeText = "macrdp authenticates RDP clients against your Mac account and "
-            + "starts headless via launchd, so the password is stored in your login Keychain. "
-            + "It never leaves this Mac."
-        a.addButton(withTitle: "Save")
-        a.addButton(withTitle: "Cancel")
+        a.messageText = L("Enter your macOS account password")
+        a.informativeText = L("macrdp uses your Mac account to verify RDP sign-ins. To start in the background, it stores your password in your login Keychain on this Mac only.")
+        a.addButton(withTitle: L("Save"))
+        a.addButton(withTitle: L("Cancel"))
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.placeholderString = "Account password for \(NSUserName())"
+        field.placeholderString = L("Account password for %@", account)
         a.accessoryView = field
         a.window.initialFirstResponder = field
         NSApp.activate(ignoringOtherApps: true)
         guard a.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return false }
         // Check it before saving (#266): a mistyped password stored here used to
         // send the server into a restart loop of failed logins.
-        if verifyAccountPassword(field.stringValue) == false {
-            alert(style: .warning, "That password isn't right",
-                  "It doesn't match the macOS account \(NSUserName()). Nothing was saved; try again.")
+        if verifyAccountPassword(field.stringValue, account: account) == false {
+            alert(style: .warning, L("That password isn't right"),
+                  L("The password doesn't match the macOS account %@. Nothing was saved. Try again.", account))
             return promptAndStorePassword()
         }
         let r = run("/usr/bin/security",
-                    ["add-generic-password", "-U", "-s", "macrdp", "-a", NSUserName(),
+                    ["add-generic-password", "-U", "-s", "macrdp", "-a", account,
                      "-w", field.stringValue])
         if r.code != 0 {
-            alert(style: .critical, "Couldn't save password", "Keychain returned an error.")
+            alert(style: .critical, L("Couldn't save password"), L("Keychain returned an error."))
             return false
         }
         return true
@@ -435,10 +461,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// command line, so it never shows in `ps`). true / false when the account
     /// answered; nil when it couldn't be checked, in which case the caller saves
     /// it anyway and the server's own check decides.
-    func verifyAccountPassword(_ password: String) -> Bool? {
+    func verifyAccountPassword(_ password: String, account: String) -> Bool? {
         do {
             let node = try ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeAuthentication))
-            let record = try node.record(withRecordType: kODRecordTypeUsers, name: NSUserName(), attributes: nil)
+            let record = try node.record(withRecordType: kODRecordTypeUsers, name: account, attributes: nil)
             try record.verifyPassword(password)
             return true
         } catch let e as NSError where e.domain == ODFrameworkErrorDomain && e.code == Int(kODErrorCredentialsInvalid.rawValue) {
@@ -448,24 +474,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func remindPermissions() {
-        let a = NSAlert()
-        a.messageText = "Grant macrdp two permissions"
-        a.informativeText = "macrdp needs Screen Recording (to share the display) and "
-            + "Accessibility (to forward keyboard/mouse). Enable macrdp.app in System "
-            + "Settings → Privacy & Security, then it'll work."
-        a.addButton(withTitle: "Open Privacy Settings")
-        a.addButton(withTitle: "Later")
-        NSApp.activate(ignoringOtherApps: true)
-        if a.runModal() == .alertFirstButtonReturn { openScreenRecording() }
-    }
-
     func alert(style: NSAlert.Style, _ message: String, _ info: String) {
         let a = NSAlert()
         a.alertStyle = style
         a.messageText = message
         a.informativeText = info
-        a.addButton(withTitle: "OK")
+        a.addButton(withTitle: L("OK"))
         NSApp.activate(ignoringOtherApps: true)
         _ = a.runModal()
     }
@@ -502,7 +516,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for it in list {
             guard let vid = hex4(it["idVendor"]), let pid = hex4(it["idProduct"]) else { continue }
             let name = (it["USB Product Name"] as? String)
-                ?? (it["IORegistryEntryName"] as? String) ?? "USB device"
+                ?? (it["IORegistryEntryName"] as? String) ?? L("USB device")
             let man = (it["USB Vendor Name"] as? String) ?? ""
             let label = (man.isEmpty || name.contains(man)) ? name : "\(name) (\(man))"
             // De-dupe identical VID/PID (e.g. two of the same stick) by key.
@@ -525,15 +539,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func pickUsbTrigger() -> TriggerChoice {
         let devices = usbDevices()
         let a = NSAlert()
-        a.messageText = "Choose the USB trigger device"
-        a.informativeText = "macOS loads the smart-card driver only while a USB device with a "
-            + "matching ID is plugged in. Pick the device you'll keep attached as the trigger "
-            + "(any USB stick works), or choose \u{201C}Keep default trigger\u{201D} to leave it "
-            + "unchanged."
-        a.addButton(withTitle: "Install")
-        a.addButton(withTitle: "Cancel")
+        a.messageText = L("Choose the USB trigger device")
+        a.informativeText = L("macOS loads the smart-card driver only while a USB device with a matching ID is connected. Choose a device you can leave connected, such as a USB stick, or keep the default trigger.")
+        a.addButton(withTitle: L("Install"))
+        a.addButton(withTitle: L("Cancel"))
         let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 340, height: 26))
-        popup.addItem(withTitle: "Keep default trigger")
+        popup.addItem(withTitle: L("Keep default trigger"))
         for d in devices { popup.addItem(withTitle: "\(d.label)  —  \(d.vid):\(d.pid)") }
         a.accessoryView = popup
         a.window.initialFirstResponder = popup
@@ -556,18 +567,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let a = NSAlert()
             a.messageText = msg
             a.informativeText = info
-            a.addButton(withTitle: "OK")
+            a.addButton(withTitle: L("OK"))
             NSApp.activate(ignoringOtherApps: true)
             _ = a.runModal()
         }
         guard let app = locateServerApp() else {
-            say("macrdp.app not found", "Install macrdp.app first, then run this again.")
+            say(L("Can't find macrdp.app"), L("Install macrdp.app first, then run this again."))
             return
         }
         let installer = app.appendingPathComponent("Contents/Resources/install-ifd-handler.sh").path
         guard FileManager.default.fileExists(atPath: installer) else {
-            say("Installer not found",
-                "This macrdp.app build doesn't bundle the smart-card handler installer.")
+            say(L("Installer not found"),
+                L("This macrdp.app build doesn't bundle the smart-card handler installer."))
             return
         }
         var env: [String: String] = [:]
@@ -582,15 +593,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let out = run("/bin/bash", [installer], env: env)
         if out.code == 0 {
-            let trigger = picked.map { "the chosen trigger device (\($0))" } ?? "the USB trigger device"
-            say("Smart-card handler installed",
-                "Unplug/replug \(trigger) so macOS loads the driver, and make sure "
-                    + "the connecting client redirects its smart card.")
+            let trigger = picked.map { L("the chosen trigger device (%@)", $0) } ?? L("the USB trigger device")
+            say(L("Smart-card handler installed"),
+                L("Unplug and reconnect %@ so macOS loads the driver. Make sure the client redirects its smart card.", trigger))
         } else {
-            say("Install failed",
-                out.stdout.isEmpty
-                    ? "The installer exited with code \(out.code)." : String(out.stdout.suffix(800)))
+            say(L("Install failed"),
+                installerError(out))
         }
+    }
+
+    /// Preserve the raw diagnostic below a localized summary.
+    private func installerError(_ result: (code: Int32, stdout: String)) -> String {
+        let summary = L("The installer exited with code %@.", String(result.code))
+        let detail = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return detail.isEmpty ? summary : summary + "\n\n" + String(detail.suffix(800))
     }
 
     // MARK: - Smart-card handler version
@@ -621,15 +637,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// At launch: if smart-card redirection is on but the installed handler is
     /// too old to reach this macrdp, say so once and offer to update it.
     func offerSmartcardHandlerUpdateIfNeeded() {
-        guard readConfig()["ENABLE_SMARTCARD_REDIRECTION"] == "1",
+        guard parseConfigBool(readConfig()["ENABLE_SMARTCARD_REDIRECTION"] ?? "") == true,
               smartcardHandlerStatus() == .updateRequired else { return }
         let a = NSAlert()
-        a.messageText = "Update the smart-card handler"
-        a.informativeText = "This version of macrdp talks to the smart-card handler in a new, "
-            + "more private way. The installed handler is older, so redirected smart cards won't "
-            + "work until it's updated (one admin prompt)."
-        a.addButton(withTitle: "Update…")
-        a.addButton(withTitle: "Later")
+        a.messageText = L("Update the smart-card handler")
+        a.informativeText = L("macrdp now uses a more private connection to the smart-card driver. Update the driver to keep using redirected cards. macOS will ask for administrator approval once.")
+        a.addButton(withTitle: L("Update…"))
+        a.addButton(withTitle: L("Later"))
         NSApp.activate(ignoringOtherApps: true)
         if a.runModal() == .alertFirstButtonReturn {
             installSmartcardHandler()
@@ -668,10 +682,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// bundles, via its embedded installer — one admin prompt, then Core Audio
     /// restarts so the device appears.
     @objc func installMicDriver() {
-        runMicInstaller(args: [], done: "“macrdp Microphone” is installed",
-                        info: "Turn on Microphone redirection and apply, then have the client redirect "
-                            + "its mic (mstsc: Local Resources → Remote audio → Settings → Record from "
-                            + "this computer; FreeRDP: /microphone).")
+        runMicInstaller(args: [], done: L("“macrdp Microphone” is installed"),
+                        info: L("Enable microphone redirection and click Apply. In mstsc, select Local Resources → Remote audio → Settings → Record from this computer. In FreeRDP, use /microphone."))
     }
 
     /// The driver's plug-in object in Core Audio, or nil when it isn't loaded.
@@ -725,8 +737,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Remove the driver — one admin prompt; Core Audio restarts.
     @objc func removeMicDriver() {
-        runMicInstaller(args: ["--uninstall"], done: "“macrdp Microphone” is removed",
-                        info: "It no longer appears as an input device.")
+        runMicInstaller(args: ["--uninstall"], done: L("“macrdp Microphone” is removed"),
+                        info: L("It no longer appears as an input device."))
     }
 
     private func runMicInstaller(args: [String], done: String, info: String) {
@@ -734,27 +746,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let a = NSAlert()
             a.messageText = msg
             a.informativeText = info
-            a.addButton(withTitle: "OK")
+            a.addButton(withTitle: L("OK"))
             NSApp.activate(ignoringOtherApps: true)
             _ = a.runModal()
         }
         guard let app = locateServerApp() else {
-            say("macrdp.app not found", "Install macrdp.app first, then run this again.")
+            say(L("Can't find macrdp.app"), L("Install macrdp.app first, then run this again."))
             return
         }
         let installer = app.appendingPathComponent("Contents/Resources/install-audio-plugin.sh").path
         guard FileManager.default.fileExists(atPath: installer) else {
-            say("Installer not found",
-                "This macrdp.app build doesn't bundle the macrdp Microphone driver.")
+            say(L("Installer not found"),
+                L("This macrdp.app build doesn't bundle the macrdp Microphone driver."))
             return
         }
         let out = run("/bin/bash", [installer] + args)
         if out.code == 0 {
             say(done, info)
         } else {
-            say("That didn’t work",
-                out.stdout.isEmpty
-                    ? "The installer exited with code \(out.code)." : String(out.stdout.suffix(800)))
+            say(L("Operation failed"),
+                installerError(out))
         }
     }
 
@@ -779,27 +790,46 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// (config value, menu label) for the keyboard-layout picker. The empty
     /// value = no translation (positional keycodes / US ANSI). Values match the
     /// short names `--keyboard-layout` accepts.
-    static let keyboardLayouts: [(String, String)] = [
-        ("", "US / default (no translation)"),
-        ("british", "British"),
-        ("french", "French (AZERTY)"),
-        ("german", "German (QWERTZ)"),
-        ("swissgerman", "Swiss German"),
-        ("spanish", "Spanish"),
-        ("italian", "Italian"),
-        ("portuguese", "Portuguese"),
-        ("brazilian", "Portuguese (Brazil)"),
-        ("dutch", "Dutch"),
-        ("belgian", "Belgian"),
-        ("swedish", "Swedish"),
-        ("norwegian", "Norwegian"),
-        ("danish", "Danish"),
-        ("finnish", "Finnish"),
-        ("russian", "Russian"),
-        ("polish", "Polish"),
-        ("czech", "Czech"),
-        ("hungarian", "Hungarian"),
-    ]
+    static var keyboardLayouts: [(String, String)] {
+        [
+            ("", L("US / default (no translation)")),
+            ("british", L("British")),
+            ("french", L("French (AZERTY)")),
+            ("german", L("German (QWERTZ)")),
+            ("swissgerman", L("Swiss German")),
+            ("spanish", L("Spanish")),
+            ("italian", L("Italian")),
+            ("portuguese", L("Portuguese")),
+            ("brazilian", L("Portuguese (Brazil)")),
+            ("dutch", L("Dutch")),
+            ("belgian", L("Belgian")),
+            ("swedish", L("Swedish")),
+            ("norwegian", L("Norwegian")),
+            ("danish", L("Danish")),
+            ("finnish", L("Finnish")),
+            ("russian", L("Russian")),
+            ("polish", L("Polish")),
+            ("czech", L("Czech")),
+            ("hungarian", L("Hungarian")),
+        ]
+    }
+
+    /// Include loopback clients and use the actual listener, even if config.env
+    /// was edited after launch. Defer on an inconclusive process inspection.
+    func hasActiveDesktop(pid: Int) -> Bool {
+        let result = run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-Fn"])
+        return result.code != 0 || Self.hasInboundConnection(result.stdout)
+    }
+
+    static func hasInboundConnection(_ listing: String) -> Bool {
+        let endpoints = listing.split(separator: "\n").filter { $0.hasPrefix("n") }.map { $0.dropFirst() }
+        let ports = Set(endpoints.filter { !$0.contains("->") }.compactMap { $0.split(separator: ":").last })
+        guard !ports.isEmpty else { return true }
+        return endpoints.contains {
+            guard let arrow = $0.range(of: "->"), let port = $0[..<arrow.lowerBound].split(separator: ":").last else { return false }
+            return ports.contains(port)
+        }
+    }
 
     /// Re-exec the agent so config.env changes take effect, if it's running.
     func applyIfRunning() {
@@ -815,52 +845,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         NSWorkspace.shared.open(logURL)
     }
-    @objc func openScreenRecording() {
-        openURL("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-    }
-    @objc func openAccessibility() {
-        openURL("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-    }
     @objc func quit() { NSApp.terminate(nil) }
-
-    func openURL(_ s: String) { if let u = URL(string: s) { NSWorkspace.shared.open(u) } }
 
     // MARK: - config.env IO
 
     func readConfig() -> [String: String] {
         guard let text = try? String(contentsOf: configURL, encoding: .utf8) else { return [:] }
-        var d: [String: String] = [:]
-        for raw in text.split(separator: "\n") {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            guard let eq = line.firstIndex(of: "=") else { continue }
-            let k = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
-            var v = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-            v = v.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-            d[k] = v
-        }
-        return d
+        return parseConfigText(text)
     }
 
     func writeConfig(key: String, value: String) {
         let value = configSafeValue(value)
         ensureConfigExists()
         guard let text = try? String(contentsOf: configURL, encoding: .utf8) else { return }
-        var lines = text.components(separatedBy: "\n")
-        var found = false
-        for (i, raw) in lines.enumerated() {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("#") { continue }
-            guard let eq = line.firstIndex(of: "=") else { continue }
-            let k = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
-            if k == key { lines[i] = "\(key)=\(value)"; found = true; break }
-        }
-        if !found { lines.append("\(key)=\(value)") }
-        // Always end with exactly one trailing newline — a config file with no
-        // final newline makes a downstream append concatenate onto the last
-        // key (which silently corrupted VD_HEIGHT + a new key once).
-        let body = lines.joined(separator: "\n")
-        let out = body.hasSuffix("\n") ? body : body + "\n"
+        let out = configTextSetting(text, key: key, value: value)
         try? out.write(to: configURL, atomically: true, encoding: .utf8)
     }
 
@@ -919,6 +917,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 let cliArgs = CommandLine.arguments
 if cliArgs.contains("--install-agent") || cliArgs.contains("--print-paths") {
     exit(AppController().runHeadless(cliArgs))
+}
+// Render fixed, non-user samples. Never open the guide or start a server.
+if let i = cliArgs.firstIndex(of: "--render-setup"), i + 1 < cliArgs.count {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    exit(ScreenshotRenderer.setup(dir: cliArgs[i + 1], controller: AppController()))
 }
 // The user manual's screenshots (docs/user-manual.md), drawn offscreen.
 if let i = cliArgs.firstIndex(of: "--render-screenshots"), i + 1 < cliArgs.count {

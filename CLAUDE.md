@@ -19,6 +19,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 >   process model, audio rate). Read before adding a module or touching a cross-cutting path.
 > - `docs/cli.md` — build/run/test commands, the full CLI flag + env-var reference.
 >   Read before adding or changing a flag, or when a command/tunable is needed.
+> - `docs/compatibility.md` — the 1.0 compatibility promise (draft): which flags, `config.env` keys,
+>   audit/stats fields and install paths are stable, and how deprecation works. Read before renaming or
+>   removing any of them, or changing a default.
 > - `docs/oss-rdp-server-comparison.md` — the verified evidence behind the "first OSS
 >   RDP server to…" claims (and what NOT to claim). Read before repeating any of them.
 > - `docs/ironrdp-divergences.md` — macrdp's divergences in the `ironrdp-*` crates, which
@@ -27,10 +30,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Status
 
 Functional v0 — daily-driver usable on a trusted LAN and over the internet
-(VPN/ZeroTier). **Latest release: v0.17.1** (audio: rebind a capture stream gone silent after a display re-mode #368;
-adaptive bitrate: slow climb bounded to 80–125% of the trouble point #371; first release signed with the new
-Developer ID certificate; v0.17.0: local relay socket #364–#366; v0.16.0: security release,
-GHSA-hj29-c88f-pgxc UDP + login lockout, GHSA-cq74-q9j5-33c7 local channels closed to other accounts).
+(VPN/ZeroTier). **Latest release: v0.19.3** (ClearCodec sequence kept across ResetGraphics, likely mstsc 0xd06 fix #419;
+config.env read one way in server and controller: repeated flags, on/off spellings, BOM/CR, unknown-key warnings
+#410/#412/#414/#416/#417; v0.19.2: picky-asn1-der 0.5.9 #395, CURSOR_SCALE #398, Cmd+` off the server thread #405;
+v0.16.0: security release, GHSA-hj29-c88f-pgxc and GHSA-cq74-q9j5-33c7).
 **Per-release detail — what shipped, what was verified live, the war stories — lives in
 `docs/release-history.md`; read it before reasoning about when/why something changed.**
 Release cuts update that file, the README Status (replace the **Latest** line and push the
@@ -44,8 +47,9 @@ publishing.** The v0.11.2 DMG shipped without the camera extension (#319).
 
 - **`/Applications/macrdp.app` is not `target/release/macrdp`.** Restarting the LaunchAgent
   re-launches the *installed* bundle; it never rebuilds. And a quiet startup proves
-  nothing, because `config.env` silently ignores unknown keys, so a stale binary just
-  drops a new setting. Rebuild, verify and watch the log using the steps in `docs/cli.md`
+  nothing: a stale binary doesn't know a new setting. Since 0.19.3 it at least logs
+  `config.env key X is not one this version of macrdp reads` at startup; older binaries
+  drop it silently. Rebuild, verify and watch the log using the steps in `docs/cli.md`
   ("Deploying a change to the installed bundle").
 - **Synthetic-input bugs: ask the user what they *saw*.** The log often records only a
   pass/fail outcome. Five different auto-unlock failures logged identically; "the field
